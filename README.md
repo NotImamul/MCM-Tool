@@ -5,6 +5,8 @@
 ![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)
 ![Sources](https://img.shields.io/badge/Sources-Modrinth%20%2B%20CurseForge-1BD96A)
 
+> **Note:** Let me clear it up, This tool is made with the help of AI. Specifically Gemini 4 Neon xhigh. 
+
 A **zero-dependency Python 3.10+ command-line manager** for updating, searching, installing, and safely deleting your Minecraft content directly from **Modrinth** and **CurseForge**:
 
 - **Mods** (`.jar`) — Fabric, NeoForge, Forge, and Quilt, with automatic recursive dependency resolution
