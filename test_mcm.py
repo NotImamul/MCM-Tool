@@ -1796,6 +1796,57 @@ class TestV1Features(unittest.TestCase):
             parsed = json.loads(buf.getvalue())
             self.assertEqual(parsed["errors"], 0)
 
+    def test_launch_quick_switcher_and_apply_settings_change(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mc_dir = Path(td) / ".minecraft"
+            mc_dir.mkdir()
+            settings = mcm.resolve_startup_settings(
+                minecraft_dir_override=mc_dir,
+                mc_version_override="1.21.4",
+                loader_override="fabric",
+                noninteractive=True,
+            )
+            states = {ct.key: mcm._new_category_state() for ct in settings.content_types}
+            states["mods"]["checked"] = True
+            states["mods"]["mr_checked"] = True
+            states["mods"]["cf_checked"] = True
+
+            # Switching version/loader/channel updates content_types, saves config, and clears checked flags.
+            ok = mcm.apply_settings_change(
+                settings,
+                states,
+                mc_version="1.20.1",
+                modrinth_loader="forge",
+                curseforge_loader_id=1,
+                update_loader=True,
+                release_channel="beta",
+            )
+            self.assertTrue(ok)
+            self.assertEqual(settings.mc_version, "1.20.1")
+            self.assertEqual(settings.modrinth_loader, "forge")
+            self.assertEqual(settings.release_channel, "beta")
+            mods_cfg = next(ct for ct in settings.content_types if ct.key == "mods")
+            self.assertEqual(mods_cfg.mc_version, "1.20.1")
+            self.assertEqual(mods_cfg.curseforge_loader_id, 1)
+            self.assertFalse(states["mods"]["checked"])
+            self.assertFalse(states["mods"]["mr_checked"])
+
+            saved = mcm.load_instance_config(mc_dir)
+            self.assertEqual(saved["mc_version"], "1.20.1")
+            self.assertEqual(saved["modrinth_loader"], "forge")
+            self.assertTrue(saved["prompt_on_launch"])
+
+            # Launch quick-switcher lets user switch version then press Enter to continue.
+            with mock.patch("builtins.input", side_effect=["v", "1.21.5", ""]):
+                updated = mcm.confirm_or_customize_launch(settings)
+            self.assertEqual(updated.mc_version, "1.21.5")
+
+            # When prompt_on_launch is False, confirm_or_customize_launch returns immediately without calling input.
+            mcm.apply_settings_change(updated, prompt_on_launch=False)
+            with mock.patch("builtins.input", side_effect=AssertionError("should not prompt")):
+                skipped = mcm.confirm_or_customize_launch(updated)
+            self.assertEqual(skipped.mc_version, "1.21.5")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -201,6 +201,7 @@ class AppSettings:
     datapack_targets: list[tuple[str, Path]]
     config_data: dict[str, Any] = field(default_factory=dict)
     instance_name: str | None = None
+    _was_prompted: bool = False
 
 
 def enable_windows_ansi() -> bool:
@@ -669,6 +670,7 @@ def _default_instance_config() -> dict[str, Any]:
         "curseforge_loader_id": None,
         "release_channel": "release",
         "datapacks_dir": None,
+        "prompt_on_launch": True,
         "curseforge_key_source": "env" if os.environ.get("CURSEFORGE_API_KEY") else "none",
         "pinned_versions": {},
         "ignored_items": [],
@@ -694,6 +696,8 @@ def load_instance_config(minecraft_dir: Path) -> dict[str, Any]:
             ):
                 if key in raw:
                     cfg_data[key] = raw[key]
+            if isinstance(raw.get("prompt_on_launch"), bool):
+                cfg_data["prompt_on_launch"] = raw["prompt_on_launch"]
             if isinstance(raw.get("pinned_versions"), dict):
                 cfg_data["pinned_versions"] = {
                     str(k): str(v) for k, v in raw["pinned_versions"].items() if v is not None
@@ -717,6 +721,7 @@ def save_instance_config(minecraft_dir: Path, cfg_data: dict[str, Any]) -> None:
         "curseforge_loader_id",
         "release_channel",
         "datapacks_dir",
+        "prompt_on_launch",
         "pinned_versions",
         "ignored_items",
     ):
@@ -1523,6 +1528,182 @@ def is_plausible_mc_version(version: str) -> bool:
     return bool(MC_VERSION_RE.match((version or "").strip()))
 
 
+def prompt_for_mc_version(current: str | None = None) -> str:
+    """Prompt interactively for a target Minecraft version with plausibility validation."""
+    hint = f" [{current}]" if current else " (e.g. 1.21.4, 26.3)"
+    while True:
+        try:
+            candidate = input(
+                c(f"  Target Minecraft version{hint}: ", Color.BOLD)
+            ).strip()
+        except (KeyboardInterrupt, EOFError):
+            print()
+            sys.exit(0)
+        if not candidate:
+            if current:
+                return current
+            print(c("  Please enter a Minecraft version string.", Color.YELLOW))
+            continue
+        if not is_plausible_mc_version(candidate):
+            print(
+                c(
+                    f"  [!] '{candidate}' doesn't look like a standard Minecraft version.",
+                    Color.YELLOW,
+                )
+            )
+            try:
+                confirm = input(
+                    c(f"      Use '{candidate}' anyway? (y/n): ", Color.BOLD)
+                ).strip().lower()
+            except (KeyboardInterrupt, EOFError):
+                print()
+                sys.exit(0)
+            if confirm not in ("y", "yes"):
+                continue
+        return candidate
+
+
+def prompt_for_release_channel(current: str = "release") -> str:
+    """Prompt interactively for the preferred update release channel."""
+    options = [("1", "release"), ("2", "beta"), ("3", "alpha")]
+    print(f"\n  Select release channel (current: {current}):")
+    print(
+        f"    {c('[1]', Color.GREEN, Color.BOLD)} release (stable)   "
+        f"{c('[2]', Color.YELLOW, Color.BOLD)} beta   "
+        f"{c('[3]', Color.MAGENTA, Color.BOLD)} alpha"
+    )
+    while True:
+        try:
+            pick = input(c(f"  Channel (1-3, Enter to keep {current}): ", Color.BOLD)).strip().lower()
+        except (KeyboardInterrupt, EOFError):
+            print()
+            sys.exit(0)
+        if not pick:
+            return current
+        matched = next((opt[1] for opt in options if pick in opt), None)
+        if matched:
+            return matched
+        print(c("  Invalid choice. Enter 1-3 or channel name.", Color.YELLOW))
+
+
+def apply_settings_change(
+    settings: AppSettings,
+    states: dict[str, dict[str, Any]] | None = None,
+    *,
+    mc_version: str | None = None,
+    modrinth_loader: str | None = None,
+    curseforge_loader_id: int | None = None,
+    update_loader: bool = False,
+    release_channel: str | None = None,
+    prompt_on_launch: bool | None = None,
+) -> bool:
+    """
+    Apply runtime setting changes, rebuild `content_types`, persist `mcm_config.json`,
+    and invalidate cached update checks when version/loader/channel changes.
+    Returns True if settings were saved cleanly.
+    """
+    check_invalidated = False
+    if mc_version is not None and mc_version != settings.mc_version:
+        settings.mc_version = mc_version
+        settings.config_data["mc_version"] = mc_version
+        check_invalidated = True
+    if update_loader and (
+        modrinth_loader != settings.modrinth_loader
+        or curseforge_loader_id != settings.curseforge_loader_id
+    ):
+        settings.modrinth_loader = modrinth_loader
+        settings.curseforge_loader_id = curseforge_loader_id
+        settings.config_data["modrinth_loader"] = modrinth_loader
+        settings.config_data["curseforge_loader_id"] = curseforge_loader_id
+        check_invalidated = True
+    if release_channel is not None and release_channel != settings.release_channel:
+        norm_ch = resolve_release_channel(release_channel)
+        settings.release_channel = norm_ch
+        settings.config_data["release_channel"] = norm_ch
+        check_invalidated = True
+    if prompt_on_launch is not None:
+        settings.config_data["prompt_on_launch"] = bool(prompt_on_launch)
+
+    dp_dir = next((ct.directory for ct in settings.content_types if ct.key == "datapacks"), None)
+    settings.content_types = build_content_types(
+        settings.minecraft_dir,
+        settings.backup_root,
+        settings.mc_version,
+        settings.modrinth_loader,
+        settings.curseforge_loader_id,
+        settings.release_channel,
+        dp_dir,
+    )
+
+    if check_invalidated and states:
+        for st in states.values():
+            st["checked"] = False
+            st["mr_checked"] = False
+            st["cf_checked"] = False
+            st["mr_error"] = None
+            st["cf_error"] = None
+
+    try:
+        save_instance_config(settings.minecraft_dir, settings.config_data)
+        return True
+    except OSError as err:
+        print(c(f"  [!] Could not save {MCM_CONFIG_FILENAME}: {err}", Color.YELLOW))
+        return False
+
+
+def confirm_or_customize_launch(settings: AppSettings) -> AppSettings:
+    """
+    Show a one-line launch summary for returning users so pressing Enter continues immediately
+    while `[v]`, `[l]`, `[c]`, or `[i]` lets them switch version, loader, channel, or instance.
+    """
+    if settings.config_data.get("prompt_on_launch") is False:
+        return settings
+
+    sep = g("•", "|")
+    while True:
+        loader_disp = (
+            settings.modrinth_loader.capitalize() if settings.modrinth_loader else "Packs Only"
+        )
+        inst_disp = settings.instance_name or settings.minecraft_dir.name
+        print(
+            f"\n  {c('Saved session:', Color.CYAN, Color.BOLD)} "
+            f"{inst_disp} {sep} MC {settings.mc_version} {sep} {loader_disp} {sep} {settings.release_channel}"
+        )
+        try:
+            pick = input(
+                c(
+                    "  Enter = continue, [v] version  [l] loader  [c] channel  [i] instance  [q] quit: ",
+                    Color.BOLD,
+                )
+            ).strip().lower()
+        except (KeyboardInterrupt, EOFError):
+            print()
+            sys.exit(0)
+
+        if not pick:
+            return settings
+        if pick == "v":
+            new_ver = prompt_for_mc_version(settings.mc_version)
+            apply_settings_change(settings, mc_version=new_ver)
+        elif pick == "l":
+            new_ldr, new_cf = prompt_for_loader(allow_skip=True)
+            apply_settings_change(
+                settings, modrinth_loader=new_ldr, curseforge_loader_id=new_cf, update_loader=True
+            )
+        elif pick == "c":
+            new_ch = prompt_for_release_channel(settings.release_channel)
+            apply_settings_change(settings, release_channel=new_ch)
+        elif pick == "i":
+            switched = switch_instance_menu(settings)
+            if switched is not None:
+                settings = switched
+        elif pick in ("q", "quit"):
+            print(c("\nGoodbye! Happy gaming.\n", Color.CYAN, Color.BOLD))
+            sys.exit(0)
+        else:
+            print(c("  Enter to continue, or choose v, l, c, i, or q.", Color.YELLOW))
+
+
 def resolve_startup_settings(
     minecraft_dir_override: Path | None = None,
     mc_version_override: str | None = None,
@@ -1552,34 +1733,7 @@ def resolve_startup_settings(
         print(c("  MINECRAFT CONTENT MANAGER — QUICK SETUP", Color.CYAN, Color.BOLD))
         print(c(f"  Detected Minecraft folder: {minecraft_dir}", Color.GRAY))
         print(c(rule(heavy=True), Color.CYAN, Color.BOLD))
-        while not mc_version:
-            try:
-                candidate = input(
-                    c("  Target Minecraft version (e.g. 1.21.4, 26.3): ", Color.BOLD)
-                ).strip()
-            except (KeyboardInterrupt, EOFError):
-                print()
-                sys.exit(0)
-            if not candidate:
-                print(c("  Please enter a Minecraft version string.", Color.YELLOW))
-                continue
-            if not is_plausible_mc_version(candidate):
-                print(
-                    c(
-                        f"  [!] '{candidate}' doesn't look like a standard Minecraft version.",
-                        Color.YELLOW,
-                    )
-                )
-                try:
-                    confirm = input(
-                        c(f"      Use '{candidate}' anyway? (y/n): ", Color.BOLD)
-                    ).strip().lower()
-                except (KeyboardInterrupt, EOFError):
-                    print()
-                    sys.exit(0)
-                if confirm not in ("y", "yes"):
-                    continue
-            mc_version = candidate
+        mc_version = prompt_for_mc_version()
     elif not mc_version:
         mc_version = "1.21.4"
 
@@ -1661,6 +1815,7 @@ def resolve_startup_settings(
         datapack_targets=datapack_targets,
         config_data=saved_cfg,
         instance_name=minecraft_dir.name,
+        _was_prompted=prompted,
     )
 
 
@@ -7983,6 +8138,76 @@ def run_cli_command(args: argparse.Namespace) -> int:
     return 1
 
 
+def settings_menu(settings: AppSettings, states: dict[str, dict[str, Any]]) -> None:
+    """Interactive settings menu to switch MC version, loader, channel, or launch prompt."""
+    while True:
+        loader_disp = settings.modrinth_loader or "Packs Only (skipped)"
+        prompt_flag = settings.config_data.get("prompt_on_launch", True) is not False
+        print("\n" + c(rule(heavy=True), Color.CYAN, Color.BOLD))
+        print_breadcrumb("Main", "Settings")
+        print(c(f"  SETTINGS  ({settings.minecraft_dir / MCM_CONFIG_FILENAME})", Color.CYAN, Color.BOLD))
+        print(c(rule(heavy=True), Color.CYAN, Color.BOLD))
+        print(f"  {c('[1]', Color.GREEN, Color.BOLD)} Minecraft Version    : {c(settings.mc_version, Color.BOLD)}")
+        print(f"  {c('[2]', Color.YELLOW, Color.BOLD)} Mod Loader           : {c(loader_disp, Color.BOLD)}")
+        print(f"  {c('[3]', Color.MAGENTA, Color.BOLD)} Release Channel      : {c(settings.release_channel, Color.BOLD)}")
+        print(
+            f"  {c('[4]', Color.BLUE, Color.BOLD)} Ask on Each Launch   : "
+            f"{c('ON' if prompt_flag else 'OFF', Color.GREEN if prompt_flag else Color.GRAY, Color.BOLD)}"
+        )
+        print(f"  {c('[5]', Color.RED, Color.BOLD)} Reset Saved Defaults (keeps pins & ignores)")
+        print(f"  {c('[b]', Color.GRAY, Color.BOLD)} Back\n")
+
+        try:
+            pick = input(c("  Select (1-5, b): ", Color.BOLD)).strip().lower()
+        except (KeyboardInterrupt, EOFError):
+            print()
+            return
+
+        if not pick or pick in ("b", "back"):
+            print()
+            return
+        if pick == "1":
+            new_ver = prompt_for_mc_version(settings.mc_version)
+            apply_settings_change(settings, states, mc_version=new_ver)
+            print(c(f"  Updated Minecraft version to {settings.mc_version}.\n", Color.GREEN))
+        elif pick == "2":
+            new_ldr, new_cf = prompt_for_loader(allow_skip=True)
+            apply_settings_change(
+                settings, states, modrinth_loader=new_ldr, curseforge_loader_id=new_cf, update_loader=True
+            )
+            print(c(f"  Updated mod loader to {settings.modrinth_loader or 'Packs Only'}.\n", Color.GREEN))
+        elif pick == "3":
+            new_ch = prompt_for_release_channel(settings.release_channel)
+            apply_settings_change(settings, states, release_channel=new_ch)
+            print(c(f"  Updated release channel to {settings.release_channel}.\n", Color.GREEN))
+        elif pick == "4":
+            apply_settings_change(settings, prompt_on_launch=not prompt_flag)
+            state_txt = "ON" if not prompt_flag else "OFF"
+            print(c(f"  Launch quick-switcher is now {state_txt}.\n", Color.GREEN))
+        elif pick == "5":
+            try:
+                go = input(
+                    c("  Reset saved version/loader/channel defaults? (y/n): ", Color.BOLD)
+                ).strip().lower()
+            except (KeyboardInterrupt, EOFError):
+                print()
+                return
+            if go in ("y", "yes"):
+                settings.config_data["mc_version"] = None
+                settings.config_data["modrinth_loader"] = None
+                settings.config_data["curseforge_loader_id"] = None
+                settings.config_data["release_channel"] = "release"
+                settings.config_data["datapacks_dir"] = None
+                settings.config_data["prompt_on_launch"] = True
+                try:
+                    save_instance_config(settings.minecraft_dir, settings.config_data)
+                    print(c("  Saved defaults reset. Next launch will ask for fresh setup.\n", Color.YELLOW))
+                except OSError as err:
+                    print(c(f"  [!] Failed to save {MCM_CONFIG_FILENAME}: {err}\n", Color.RED))
+        else:
+            print(c("  Invalid choice. Enter 1-5 or b.\n", Color.YELLOW))
+
+
 # ==============================================================================
 # INTERACTIVE MENUS (MAIN HUB -> DEDICATED CATEGORY WORKSPACES)
 # ==============================================================================
@@ -8282,11 +8507,14 @@ def run_main_menu(settings: AppSettings) -> None:
             f"{c('[i]', Color.BLUE, Color.BOLD)} Instances   "
             f"{c('[m]', Color.MAGENTA, Color.BOLD)} Modpack (.mrpack)"
         )
-        print(f"  {c('[q]', Color.RED, Color.BOLD)} Quit")
+        print(
+            f"  {c('[s]', Color.GREEN, Color.BOLD)} Settings   "
+            f"{c('[q]', Color.RED, Color.BOLD)} Quit"
+        )
         print()
 
         try:
-            choice = input(c("  Select (1-4, b, d, i, m, q): ", Color.BOLD)).strip().lower()
+            choice = input(c("  Select (1-4, b, d, i, m, s, q): ", Color.BOLD)).strip().lower()
         except (KeyboardInterrupt, EOFError):
             print(c("\nGoodbye! Happy gaming.\n", Color.CYAN, Color.BOLD))
             return
@@ -8341,11 +8569,13 @@ def run_main_menu(settings: AppSettings) -> None:
                 print(c(f"\n  Switched to instance: {settings.minecraft_dir}\n", Color.GREEN, Color.BOLD))
         elif choice == "m":
             modpack_menu(settings, states)
+        elif choice == "s":
+            settings_menu(settings, states)
         elif choice in ("5", "q", "quit"):
             print(c("\nGoodbye! Happy gaming.\n", Color.CYAN, Color.BOLD))
             return
         else:
-            print(c("\n  Invalid choice. Please enter 1-4, b, d, i, m, or q.", Color.YELLOW))
+            print(c("\n  Invalid choice. Please enter 1-4, b, d, i, m, s, or q.", Color.YELLOW))
 
 
 # ==============================================================================
@@ -8360,6 +8590,8 @@ def main(argv: list[str] | None = None) -> None:
         if parsed.command:
             sys.exit(run_cli_command(parsed))
     settings = resolve_startup_settings()
+    if not settings._was_prompted:
+        settings = confirm_or_customize_launch(settings)
     run_main_menu(settings)
 
 

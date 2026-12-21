@@ -29,7 +29,7 @@ A **zero-dependency Python 3.10+ command-line manager** for updating, searching,
 - **Health Check / Doctor (`[d]`)** — Diagnoses corrupt ZIP/JARs, duplicate mod IDs, Fabric/Forge/NeoForge loader mismatches, missing cached required dependencies, disabled counts, and leftover `.part` temp files (with cleanup).
 - **Instance / Profile Switcher (`[i]`)** — Auto-detects Vanilla, Prism Launcher, MultiMC, Modrinth App, and CurseForge instances, plus custom saved profiles.
 - **Modpack `.mrpack` Import & Export (`[m]`)** — Exports mods to Modrinth `.mrpack` v1 archives (with optional local overrides) and safely imports `.mrpack` archives transactionally with path-traversal protection and undo manifests.
-- **Persistent Settings, Pins & Ignores (`mcm_config.json`)** — Remembers instance path, MC version, loader, release channel, selected world datapacks folder, pinned versions, and ignored items *(without saving plaintext API keys)*.
+- **Persistent Settings, Pins & Ignores (`mcm_config.json`)** — Remembers instance path, MC version, loader, release channel, selected world datapacks folder, pinned versions, and ignored items *(without saving plaintext API keys)*. Shows a one-line quick-switcher on each launch (`Enter` to continue, `v`/`l`/`c`/`i` to switch version/loader/channel/instance), and includes `[s] Settings` on the Main Menu.
 - **Enable / Disable Toggle (`[t]`)** — Toggles `.jar`, `.zip`, and folder packs using `.disabled` suffixes and keeps `options.txt` `resourcePacks` synced for resource packs.
 - **Direct CLI Commands** — Use `mcm.py` interactively or pass subcommands (`scan`, `update`, `search`, `doctor`, `backup`, `export`, `import`, `instances`) with `--json` and `--dry-run` flags.
 - **Polish & Cross-Platform Safety** — Compact ASCII banner + status strip, threaded API spinners, ANSI-aware boxed status tables, breadcrumbs (`Main › Mods › Search`), consistent `b`/`q`/`r` keys, `NO_COLOR`/non-TTY detection, and ASCII fallback when Unicode isn't supported.
@@ -135,7 +135,7 @@ To skip startup prompts or point MCM at a custom launcher instance / specific wo
   [4] Shader Packs    ( 5 local)  shaderpacks\
 
   [b] Backups & Restore   [d] Doctor   [i] Instances   [m] Modpack (.mrpack)
-  [q] Quit
+  [s] Settings   [q] Quit
 ```
 
 ### Category Workspace Menu
