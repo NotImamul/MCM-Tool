@@ -652,5 +652,1150 @@ class TestReportAndRanking(unittest.TestCase):
         self.assertEqual(mcm.get_item_bucket(item, {"mr_error": "boom", "cf_error": None}), "lookup_failed")
 
 
+class TestSecondAuditRegressions(unittest.TestCase):
+    def test_planned_dependency_pin_validation_and_transitive_traversal(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = _make_cfg(Path(td))
+            root = {
+                "platform": "modrinth",
+                "project_id": "projA",
+                "version_id": "verA2",
+                "page_url": "https://modrinth.com/mod/a",
+                "raw_deps": [{"project_id": "projB", "version_id": "verB1"}],
+            }
+            planned_mismatch = {
+                "projB": {
+                    "version_id": "verB2",
+                    "name": "Lib B",
+                    "version_label": "2.0.0",
+                    "url": "https://modrinth.com/mod/b",
+                    "raw_deps": [],
+                }
+            }
+            _, _, unavail = mcm.resolve_required_dependencies(
+                root, [], cfg, planned_versions=planned_mismatch
+            )
+            self.assertEqual(len(unavail), 1)
+            self.assertIn("verB1", unavail[0]["reason"])
+
+            # Passing only project ID without version metadata must also fail pinned verification.
+            _, _, unavail_unknown = mcm.resolve_required_dependencies(
+                root, [], cfg, planned_project_ids={"projB"}
+            )
+            self.assertEqual(len(unavail_unknown), 1)
+            self.assertIn("Cannot verify", unavail_unknown[0]["reason"])
+
+            # Matching pin passes and traverses transitive dep C from planned B.
+            planned_match = {
+                "projB": {
+                    "version_id": "verB1",
+                    "name": "Lib B",
+                    "version_label": "1.0.0",
+                    "url": "https://modrinth.com/mod/b",
+                    "raw_deps": [{"project_id": "projC", "version_id": None}],
+                }
+            }
+
+            def fake_http(url: str, **kwargs: object) -> object:
+                if "/v2/projects?" in url:
+                    return [{"id": "projC", "slug": "libc", "title": "Lib C"}]
+                if "/v2/project/projC/version?" in url:
+                    return [
+                        {
+                            "id": "verC1",
+                            "project_id": "projC",
+                            "version_number": "1.0",
+                            "version_type": "release",
+                            "date_published": "2026-01-01T00:00:00Z",
+                            "game_versions": ["1.21.4"],
+                            "loaders": ["fabric"],
+                            "files": [{"primary": True, "filename": "libc.jar", "url": "https://x/libc.jar", "hashes": {}}],
+                        }
+                    ]
+                raise AssertionError(url)
+
+            with mock.patch.object(mcm, "http_json", side_effect=fake_http):
+                _, missing, unavail_ok = mcm.resolve_required_dependencies(
+                    root, [], cfg, planned_versions=planned_match
+                )
+            self.assertEqual(unavail_ok, [])
+            self.assertEqual([d["project_id"] for d in missing], ["projC"])
+
+    def test_failed_dep_lookups_are_unresolved_not_silent(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = _make_cfg(Path(td))
+            cfg.directory.mkdir(parents=True, exist_ok=True)
+            jar = cfg.directory / "libb.jar"
+            jar.write_bytes(_make_zip_bytes({"fabric.mod.json": json.dumps({"id": "libb", "version": "1.0"})}))
+            local_b = mcm.build_item_entry(jar, cfg, compute_hashes=False)
+
+            # Pinned compatibility lookup failure returns (None, reason), not (True, None).
+            with mock.patch.object(mcm, "http_json", side_effect=RuntimeError("API down")):
+                ok_pin, reason_pin = mcm._check_local_dep_compatibility(local_b, "modrinth", "pin123", cfg)
+            self.assertIsNone(ok_pin)
+            self.assertIn("failed to verify pinned", reason_pin or "")
+
+            # Unpinned compatibility lookup failure also returns (None, reason).
+            with mock.patch.object(mcm, "http_json", side_effect=RuntimeError("timeout")):
+                ok_unpin, reason_unpin = mcm._check_local_dep_compatibility(local_b, "modrinth", None, cfg)
+            self.assertIsNone(ok_unpin)
+            self.assertIn("failed to verify", reason_unpin or "")
+
+            # Transitive dep lookup failure returns an error string instead of silent [].
+            with mock.patch.object(mcm, "http_json", side_effect=RuntimeError("503")):
+                deps, err = mcm._fetch_local_item_deps(local_b, "modrinth", cfg)
+            self.assertEqual(deps, [])
+            self.assertIsNotNone(err)
+
+            # CurseForge local item without file metadata reports unresolved error.
+            cf_deps, cf_err = mcm._fetch_local_item_deps(local_b, "curseforge", cfg)
+            self.assertEqual(cf_deps, [])
+            self.assertIsNotNone(cf_err)
+
+            # resolve_required_dependencies surfaces lookup errors in unavailable_deps.
+            root = {
+                "platform": "modrinth",
+                "project_id": "projA",
+                "version_id": "verA",
+                "page_url": "https://modrinth.com/mod/a",
+                "raw_deps": [{"project_id": "projB", "version_id": "pin123"}],
+            }
+
+            def fake_projects(url: str, **kwargs: object) -> object:
+                if "/v2/projects?" in url:
+                    return [{"id": "projB", "slug": "libb", "title": "Lib B"}]
+                raise RuntimeError("API down")
+
+            with mock.patch.object(mcm, "http_json", side_effect=fake_projects):
+                installed, missing, unavail = mcm.resolve_required_dependencies(root, [local_b], cfg)
+            self.assertEqual(installed, [])
+            self.assertEqual(missing, [])
+            self.assertEqual(len(unavail), 1)
+
+    def test_update_transaction_aborts_and_rolls_back_across_deps_and_mods(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = _make_cfg(Path(td))
+            cfg.directory.mkdir(parents=True, exist_ok=True)
+            old_jar = cfg.directory / "mod-a-1.0.jar"
+            old_jar.write_bytes(_make_zip_bytes({"fabric.mod.json": json.dumps({"id": "moda", "version": "1.0"})}))
+            new_mod_bytes = _make_zip_bytes({"fabric.mod.json": json.dumps({"id": "moda", "version": "2.0"})})
+            dep_bytes = _make_zip_bytes({"fabric.mod.json": json.dumps({"id": "libdep", "version": "1.0"})})
+
+            def _make_state() -> dict:
+                item = mcm.build_item_entry(old_jar, cfg, compute_hashes=False)
+                item["modrinth"] = {
+                    "project_id": "projA",
+                    "version_id": "verA2",
+                    "status": "update_available",
+                    "installed_compat": False,
+                    "latest_version": "2.0",
+                    "release_type": "release",
+                    "game_versions": ["1.21.4"],
+                    "url": "https://modrinth.com/mod/moda",
+                    "download_url": "https://example.com/mod-a-2.0.jar",
+                    "download_filename": "mod-a-2.0.jar",
+                    "hash_value": None,
+                    "hash_algo": None,
+                    "raw_deps": [{"project_id": "projDep", "version_id": None}],
+                }
+                item["curseforge"] = {"mod_id": 10, "status": "up_to_date"}
+                return {
+                    "loaded": True,
+                    "checked": True,
+                    "mr_checked": True,
+                    "cf_checked": True,
+                    "mr_error": None,
+                    "cf_error": None,
+                    "items": [item],
+                }
+
+            def fake_dep_http(url: str, **kwargs: object) -> object:
+                if "/v2/projects?" in url:
+                    return [{"id": "projDep", "slug": "libdep", "title": "Lib Dep"}]
+                if "/v2/project/projDep/version?" in url:
+                    return [
+                        {
+                            "id": "verDep1",
+                            "project_id": "projDep",
+                            "version_number": "1.0",
+                            "version_type": "release",
+                            "date_published": "2026-01-01T00:00:00Z",
+                            "game_versions": ["1.21.4"],
+                            "loaders": ["fabric"],
+                            "files": [{"primary": True, "filename": "libdep-1.0.jar", "url": "https://example.com/libdep-1.0.jar", "hashes": {}}],
+                        }
+                    ]
+                raise AssertionError(url)
+
+            # Case 1: Dep succeeds downloading, mod fails downloading -> nothing written to disk.
+            st1 = _make_state()
+
+            def dl_fail_mod(url: str, tp: Path, **kwargs: object) -> None:
+                if "mod-a-2.0" in url:
+                    raise RuntimeError("CDN timeout")
+                tp.write_bytes(dep_bytes)
+
+            with (
+                mock.patch.object(mcm, "http_json", side_effect=fake_dep_http),
+                mock.patch.object(mcm, "download_file", side_effect=dl_fail_mod),
+                mock.patch("builtins.input", return_value="y"),
+            ):
+                mcm.update_items_from_platform(cfg, st1, "modrinth")
+
+            self.assertEqual([p.name for p in cfg.directory.iterdir()], ["mod-a-1.0.jar"])
+            self.assertTrue(st1["cf_checked"])
+            self.assertEqual(len(st1["items"]), 1)
+
+            # Case 2: Both download, swap fails on the 2nd file (mod-a-2.0) -> dep rolled back too!
+            st2 = _make_state()
+            real_replace = os.replace
+            calls = {"n": 0}
+
+            def flaky_replace(src: str, dst: str) -> None:
+                calls["n"] += 1
+                if str(dst).endswith("mod-a-2.0.jar"):
+                    raise OSError("file locked")
+                real_replace(src, dst)
+
+            def dl_ok(url: str, tp: Path, **kwargs: object) -> None:
+                tp.write_bytes(dep_bytes if "libdep" in url else new_mod_bytes)
+
+            with (
+                mock.patch.object(mcm, "http_json", side_effect=fake_dep_http),
+                mock.patch.object(mcm, "download_file", side_effect=dl_ok),
+                mock.patch.object(os, "replace", side_effect=flaky_replace),
+                mock.patch("builtins.input", return_value="y"),
+            ):
+                mcm.update_items_from_platform(cfg, st2, "modrinth")
+
+            self.assertEqual([p.name for p in cfg.directory.iterdir()], ["mod-a-1.0.jar"])
+            self.assertTrue(st2["cf_checked"])
+            self.assertEqual(len(st2["items"]), 1)
+            self.assertIsNotNone(st2["items"][0]["curseforge"])
+
+            # Case 3: Both commit cleanly -> other platform record & checked flag invalidated!
+            st3 = _make_state()
+            with (
+                mock.patch.object(mcm, "http_json", side_effect=fake_dep_http),
+                mock.patch.object(mcm, "download_file", side_effect=dl_ok),
+                mock.patch("builtins.input", return_value="y"),
+            ):
+                mcm.update_items_from_platform(cfg, st3, "modrinth")
+
+            self.assertEqual(sorted(p.name for p in cfg.directory.iterdir()), ["libdep-1.0.jar", "mod-a-2.0.jar"])
+            self.assertFalse(st3["cf_checked"])
+            self.assertFalse(st3["checked"])
+            updated_mod = next(i for i in st3["items"] if i["item_id"] == "moda")
+            self.assertIsNone(updated_mod["curseforge"])
+
+    def test_nested_unpacked_pack_changes_detected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = _make_cfg(Path(td), key="resourcepacks")
+            pack_dir = cfg.directory / "my-pack"
+            nested = pack_dir / "assets" / "minecraft" / "textures"
+            nested.mkdir(parents=True)
+            (pack_dir / "pack.mcmeta").write_text(json.dumps({"pack": {"pack_format": 42}}), encoding="utf-8")
+            tex = nested / "stone.png"
+            tex.write_bytes(b"v1")
+
+            st = mcm._new_category_state()
+            mcm.sync_category_items(cfg, st)
+            st["checked"] = True
+            st["mr_checked"] = True
+            st["cf_checked"] = True
+
+            # Edit nested file with distinct size so signature changes reliably across filesystems.
+            tex.write_bytes(b"version-2-much-longer")
+            changed = mcm.sync_category_items(cfg, st)
+            self.assertTrue(changed)
+            self.assertFalse(st["checked"])
+            self.assertFalse(st["mr_checked"])
+            self.assertFalse(st["cf_checked"])
+
+    def test_non_dict_metadata_json_sets_meta_error_without_crashing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mods_cfg = _make_cfg(Path(td), key="mods")
+            mods_cfg.directory.mkdir(parents=True, exist_ok=True)
+            for fname, entry, payload in (
+                ("null_fabric.jar", "fabric.mod.json", "null"),
+                ("list_quilt.jar", "quilt.mod.json", "[]"),
+            ):
+                p = mods_cfg.directory / fname
+                p.write_bytes(_make_zip_bytes({entry: payload}))
+                meta = mcm.read_item_metadata(p, mods_cfg)
+                self.assertIsNotNone(meta["meta_error"])
+
+            rp_cfg = _make_cfg(Path(td), key="resourcepacks")
+            rp_cfg.directory.mkdir(parents=True, exist_ok=True)
+            rp_zip = rp_cfg.directory / "null_pack.zip"
+            rp_zip.write_bytes(_make_zip_bytes({"pack.mcmeta": "null"}))
+            self.assertIsNotNone(mcm.read_item_metadata(rp_zip, rp_cfg)["meta_error"])
+
+            rp_dir = rp_cfg.directory / "bad_pack_field"
+            rp_dir.mkdir()
+            (rp_dir / "pack.mcmeta").write_text('{"pack": 123}', encoding="utf-8")
+            self.assertIsNotNone(mcm.read_item_metadata(rp_dir, rp_cfg)["meta_error"])
+
+    def test_curseforge_does_not_fallback_to_incompatible_files(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = _make_cfg(Path(td))
+            cfg.directory.mkdir(parents=True, exist_ok=True)
+            jar = cfg.directory / "mod.jar"
+            jar.write_bytes(b"cf-incompat")
+            item = mcm.build_item_entry(jar, cfg, compute_hashes=True, compute_cf_fingerprint=True)
+            fp = item["cf_fingerprint"]
+
+            def fake_http(url: str, **kwargs: object) -> object:
+                if "fingerprints/432" in url:
+                    return {
+                        "data": {
+                            "exactMatches": [
+                                {
+                                    "file": {
+                                        "id": 100,
+                                        "modId": 55,
+                                        "fileFingerprint": fp,
+                                        "fileName": "mod-1.0.jar",
+                                        "fileDate": "2026-01-01T00:00:00Z",
+                                        "gameVersions": ["1.20.1", "Forge"],
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                if url.endswith("/v1/mods"):
+                    return {"data": [{"id": 55, "name": "ForgeOnly", "links": {"websiteUrl": "https://cf/55"}}]}
+                if "/v1/mods/55/files?" in url:
+                    return {
+                        "data": [
+                            {
+                                "id": 101,
+                                "displayName": "mod-2.0-forge.jar",
+                                "fileName": "mod-2.0-forge.jar",
+                                "fileDate": "2026-05-01T00:00:00Z",
+                                "releaseType": 1,
+                                "gameVersions": ["1.21.4", "Forge"],
+                            }
+                        ]
+                    }
+                raise AssertionError(url)
+
+            with mock.patch.object(mcm, "http_json", side_effect=fake_http):
+                ok, _, res = mcm.check_curseforge([item], cfg, "fake-key")
+                spec = mcm.fetch_latest_install_file(
+                    "curseforge", 55, "ForgeOnly", "https://cf/55", cfg, ignore_version=False
+                )
+
+            self.assertTrue(ok)
+            self.assertEqual(res[id(item)]["status"], "no_update")
+            self.assertIsNone(spec)
+
+    def test_system_exit_propagates_and_cleans_temp_files(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = _make_cfg(Path(td))
+            cfg.directory.mkdir(parents=True, exist_ok=True)
+            batch = [
+                {
+                    "platform": "modrinth",
+                    "project_id": "p1",
+                    "version_id": "v1",
+                    "name": "ExitMod",
+                    "version_label": "1.0",
+                    "release_type": "release",
+                    "game_versions": ["1.21.4"],
+                    "loaders": ["fabric"],
+                    "filename": "exit.jar",
+                    "download_url": "https://example.com/exit.jar",
+                    "page_url": "https://modrinth.com/mod/exit",
+                }
+            ]
+
+            def write_temp_then_exit(url: str, tp: Path, **kwargs: object) -> None:
+                tp.write_bytes(b"partial")
+
+            with (
+                mock.patch.object(mcm, "download_file", side_effect=write_temp_then_exit),
+                mock.patch.object(mcm, "format_downloads", side_effect=lambda x: str(x)),
+                mock.patch("builtins.print", side_effect=[None, SystemExit(42)]),
+            ):
+                with self.assertRaises(SystemExit) as ctx:
+                    mcm.install_files_batch(batch, [], cfg, require_all=True)
+
+            self.assertEqual(ctx.exception.code, 42)
+            self.assertEqual(list(cfg.directory.iterdir()), [])
+
+    def test_title_only_match_does_not_auto_replace_existing_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = _make_cfg(Path(td))
+            cfg.directory.mkdir(parents=True, exist_ok=True)
+            other_jar = cfg.directory / "other.jar"
+            other_jar.write_bytes(
+                _make_zip_bytes(
+                    {"fabric.mod.json": json.dumps({"id": "other_id", "name": "Same Name", "version": "1.0"})}
+                )
+            )
+            existing = mcm.build_item_entry(other_jar, cfg, compute_hashes=False)
+            captured: dict = {}
+
+            fake_file_info = {
+                "platform": "modrinth",
+                "project_id": "new_proj",
+                "version_id": "v1",
+                "file_id": None,
+                "name": "Same Name",
+                "version_label": "1.0",
+                "release_type": "release",
+                "game_versions": ["1.21.4"],
+                "loaders": ["fabric"],
+                "filename": "newmod.jar",
+                "download_url": "https://example.com/newmod.jar",
+                "page_url": "https://modrinth.com/mod/newmod",
+                "hash_value": None,
+                "hash_algo": None,
+                "raw_deps": [],
+                "unstable_fallback": False,
+            }
+
+            def capture_batch(
+                batch: list[dict],
+                items: list[dict],
+                c: mcm.ContentConfig,
+                require_all: bool = True,
+                cat_state: dict | None = None,
+            ) -> bool:
+                captured["batch"] = batch
+                return True
+
+            res = {
+                "platform": "modrinth",
+                "id": "new_proj",
+                "slug": "completely-different-slug",
+                "name": "Same Name",
+                "author": "alice",
+                "url": "https://modrinth.com/mod/completely-different-slug",
+                "ignore_version": False,
+            }
+
+            with (
+                mock.patch.object(mcm, "fetch_latest_install_file", return_value=fake_file_info),
+                mock.patch.object(mcm, "resolve_required_dependencies", return_value=([], [], [])),
+                mock.patch.object(mcm, "install_files_batch", side_effect=capture_batch),
+                mock.patch("builtins.input", return_value="y"),
+            ):
+                mcm.install_search_result(res, [existing], cfg)
+
+            self.assertIn("batch", captured)
+            self.assertIsNone(captured["batch"][0].get("replaces_path"))
+
+
+class TestThirdAuditRegressions(unittest.TestCase):
+    def test_installed_version_id_not_confused_with_latest_update_id(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = _make_cfg(Path(td))
+            cfg.directory.mkdir(parents=True, exist_ok=True)
+            jar = cfg.directory / "libb-1.0.jar"
+            jar.write_bytes(b"libb-v1")
+            item = mcm.build_item_entry(jar, cfg, compute_hashes=True, compute_cf_fingerprint=False)
+            h = item["sha512"]
+
+            def fake_mr(url: str, method: str = "GET", payload: object = None, **kwargs: object) -> object:
+                if url.endswith("/version_files"):
+                    return {
+                        h: {
+                            "id": "ver_installed_1",
+                            "project_id": "projB",
+                            "version_number": "1.0.0",
+                            "date_published": "2026-01-01T00:00:00Z",
+                            "game_versions": ["1.21.4"],
+                            "loaders": ["fabric"],
+                        }
+                    }
+                if url.endswith("/version_files/update"):
+                    return {
+                        h: {
+                            "id": "ver_latest_2",
+                            "project_id": "projB",
+                            "version_number": "2.0.0",
+                            "version_type": "release",
+                            "date_published": "2026-05-01T00:00:00Z",
+                            "game_versions": ["1.21.4"],
+                            "files": [{"primary": True, "hashes": {"sha512": "other"}, "url": "https://x/2.jar", "filename": "libb-2.0.jar"}],
+                        }
+                    }
+                raise AssertionError(url)
+
+            with mock.patch.object(mcm, "http_json", side_effect=fake_mr):
+                ok, _, res = mcm.check_modrinth([item], cfg)
+
+            self.assertTrue(ok)
+            item["modrinth"] = res[id(item)]
+            self.assertEqual(item["modrinth"]["version_id"], "ver_latest_2")
+            self.assertEqual(item["modrinth"]["installed_version_id"], "ver_installed_1")
+
+            # Pinning the candidate latest ID must report INCOMPATIBLE because v1 is installed!
+            compat, reason = mcm._check_local_dep_compatibility(item, "modrinth", "ver_latest_2", cfg)
+            self.assertFalse(compat)
+            self.assertIn("pinned", reason or "")
+
+            # Pinning the actual installed ID must succeed.
+            compat_ok, _ = mcm._check_local_dep_compatibility(item, "modrinth", "ver_installed_1", cfg)
+            self.assertTrue(compat_ok)
+
+            # Even without installed_version_id field, update status must not trust version_id.
+            legacy_rec = {"project_id": "projB", "version_id": "ver_latest_2", "status": "compatible_needs_update"}
+            self.assertIsNone(mcm._get_installed_version_id(legacy_rec))
+            legacy_cf = {"mod_id": 10, "file_id": 999, "status": "update_available"}
+            self.assertIsNone(mcm._get_installed_file_id(legacy_cf))
+
+    def test_install_batch_refuses_to_overwrite_unrelated_existing_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = _make_cfg(Path(td))
+            cfg.directory.mkdir(parents=True, exist_ok=True)
+            unrelated = cfg.directory / "shared.jar"
+            unrelated.write_bytes(b"unrelated-existing-mod")
+            new_bytes = _make_zip_bytes({"fabric.mod.json": json.dumps({"id": "depmod", "version": "1.0"})})
+
+            spec = {
+                "platform": "modrinth",
+                "project_id": "dep1",
+                "version_id": "v1",
+                "name": "DepMod",
+                "version_label": "1.0",
+                "release_type": "release",
+                "game_versions": ["1.21.4"],
+                "loaders": ["fabric"],
+                "filename": "shared.jar",
+                "download_url": "https://example.com/shared.jar",
+                "page_url": "https://modrinth.com/mod/dep1",
+            }
+            with mock.patch.object(mcm, "download_file") as mocked_dl:
+                ok = mcm.install_files_batch([spec], [], cfg, require_all=True)
+
+            self.assertFalse(ok)
+            mocked_dl.assert_not_called()
+            self.assertEqual(unrelated.read_bytes(), b"unrelated-existing-mod")
+
+            # Explicit same-project replacement (replaces_path set) still succeeds.
+            spec_replace = dict(spec, replaces_path=unrelated)
+            with mock.patch.object(
+                mcm, "download_file", side_effect=lambda url, tp, **kw: tp.write_bytes(new_bytes)
+            ):
+                ok2 = mcm.install_files_batch([spec_replace], [], cfg, require_all=True)
+
+            self.assertTrue(ok2)
+            self.assertEqual(unrelated.read_bytes(), new_bytes)
+
+    def test_ctrl_c_during_swap_rolls_back_and_reraises(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = _make_cfg(Path(td))
+            cfg.directory.mkdir(parents=True, exist_ok=True)
+            old_mod = cfg.directory / "mod-a-1.0.jar"
+            temp_new = cfg.directory / "tmp.part"
+            bkp = mcm.create_unique_backup_dir(cfg.backup_root, "mods")
+            old_mod.write_bytes(b"old-a")
+            temp_new.write_bytes(b"new-a")
+
+            with mock.patch.object(os, "replace", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    mcm.atomic_replace_with_backup(
+                        old_mod, temp_new, cfg.directory / "mod-a-2.0.jar", bkp, allow_overwrite_dest=False
+                    )
+            self.assertTrue(old_mod.exists())
+            self.assertEqual(old_mod.read_bytes(), b"old-a")
+
+            # Batch swap rollback on Ctrl+C during second file.
+            valid_zip = _make_zip_bytes({"fabric.mod.json": json.dumps({"id": "m", "version": "1.0"})})
+            batch = [
+                {
+                    "platform": "modrinth",
+                    "project_id": "p1",
+                    "version_id": "v1",
+                    "name": "First",
+                    "version_label": "1.0",
+                    "release_type": "release",
+                    "game_versions": ["1.21.4"],
+                    "loaders": ["fabric"],
+                    "filename": "first.jar",
+                    "download_url": "https://example.com/first.jar",
+                    "page_url": "",
+                },
+                {
+                    "platform": "modrinth",
+                    "project_id": "p2",
+                    "version_id": "v2",
+                    "name": "Second",
+                    "version_label": "1.0",
+                    "release_type": "release",
+                    "game_versions": ["1.21.4"],
+                    "loaders": ["fabric"],
+                    "filename": "second.jar",
+                    "download_url": "https://example.com/second.jar",
+                    "page_url": "",
+                },
+            ]
+            real_replace = os.replace
+
+            def interrupt_second(src: str, dst: str) -> None:
+                if str(dst).endswith("second.jar"):
+                    raise KeyboardInterrupt
+                real_replace(src, dst)
+
+            with (
+                mock.patch.object(mcm, "download_file", side_effect=lambda url, tp, **kw: tp.write_bytes(valid_zip)),
+                mock.patch.object(os, "replace", side_effect=interrupt_second),
+            ):
+                with self.assertRaises(KeyboardInterrupt):
+                    mcm.install_files_batch(batch, [], cfg, require_all=True)
+
+            self.assertFalse((cfg.directory / "first.jar").exists())
+            self.assertFalse((cfg.directory / "second.jar").exists())
+
+    def test_version_only_planned_dep_still_traverses_transitive_deps(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = _make_cfg(Path(td))
+            root = {
+                "platform": "modrinth",
+                "project_id": "projA",
+                "version_id": "verA",
+                "page_url": "https://modrinth.com/mod/a",
+                "raw_deps": [{"project_id": None, "version_id": "verB1"}],
+            }
+            planned = {
+                "projB": {
+                    "version_id": "verB1",
+                    "name": "Lib B",
+                    "version_label": "1.0",
+                    "url": "https://modrinth.com/mod/b",
+                    "raw_deps": [{"project_id": "projC", "version_id": None}],
+                }
+            }
+
+            def fake_http(url: str, **kwargs: object) -> object:
+                if "/v2/versions?" in url:
+                    return [{"id": "verB1", "project_id": "projB"}]
+                if "/v2/projects?" in url:
+                    return [{"id": "projC", "slug": "libc", "title": "Lib C"}]
+                if "/v2/project/projC/version?" in url:
+                    return [
+                        {
+                            "id": "verC1",
+                            "project_id": "projC",
+                            "version_number": "1.0",
+                            "version_type": "release",
+                            "date_published": "2026-01-01T00:00:00Z",
+                            "game_versions": ["1.21.4"],
+                            "loaders": ["fabric"],
+                            "files": [{"primary": True, "filename": "libc.jar", "url": "https://x/libc.jar", "hashes": {}}],
+                        }
+                    ]
+                raise AssertionError(url)
+
+            with mock.patch.object(mcm, "http_json", side_effect=fake_http):
+                _, missing, unavail = mcm.resolve_required_dependencies(
+                    root, [], cfg, planned_versions=planned
+                )
+
+            self.assertEqual(unavail, [])
+            self.assertEqual([d["project_id"] for d in missing], ["projC"])
+
+    def test_modrinth_does_not_offer_older_release_over_newer_compatible_beta(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = _make_cfg(Path(td))
+            cfg.directory.mkdir(parents=True, exist_ok=True)
+            jar = cfg.directory / "mod-2.0-beta.1.jar"
+            jar.write_bytes(b"beta-bytes")
+            item = mcm.build_item_entry(jar, cfg, compute_hashes=True, compute_cf_fingerprint=False)
+            h = item["sha512"]
+
+            def fake_http(url: str, method: str = "GET", payload: object = None, **kwargs: object) -> object:
+                if url.endswith("/version_files"):
+                    return {
+                        h: {
+                            "id": "v_beta_2",
+                            "project_id": "projM",
+                            "version_number": "2.0.0-beta.1",
+                            "version_type": "beta",
+                            "date_published": "2026-06-01T00:00:00Z",
+                            "game_versions": ["1.21.4"],
+                            "loaders": ["fabric"],
+                        }
+                    }
+                if url.endswith("/version_files/update"):
+                    return {
+                        h: {
+                            "id": "v_rel_1",
+                            "project_id": "projM",
+                            "version_number": "1.5.0",
+                            "version_type": "release",
+                            "date_published": "2026-04-01T00:00:00Z",
+                            "game_versions": ["1.21.4"],
+                            "files": [{"primary": True, "hashes": {"sha512": "other"}, "url": "https://x/1.5.jar", "filename": "mod-1.5.jar"}],
+                        }
+                    }
+                raise AssertionError(url)
+
+            with mock.patch.object(mcm, "http_json", side_effect=fake_http):
+                ok, _, res = mcm.check_modrinth([item], cfg)
+
+            self.assertTrue(ok)
+            self.assertEqual(res[id(item)]["status"], "up_to_date")
+
+    def test_install_files_batch_invalidates_other_platform_checked_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = _make_cfg(Path(td))
+            cfg.directory.mkdir(parents=True, exist_ok=True)
+            valid_zip = _make_zip_bytes({"fabric.mod.json": json.dumps({"id": "newmod", "version": "1.0"})})
+            cat_state = {
+                "items": [],
+                "loaded": True,
+                "checked": True,
+                "mr_checked": True,
+                "cf_checked": True,
+                "mr_error": None,
+                "cf_error": None,
+            }
+            spec = {
+                "platform": "modrinth",
+                "project_id": "p_new",
+                "version_id": "v1",
+                "name": "NewMod",
+                "version_label": "1.0",
+                "release_type": "release",
+                "game_versions": ["1.21.4"],
+                "loaders": ["fabric"],
+                "filename": "newmod.jar",
+                "download_url": "https://example.com/newmod.jar",
+                "page_url": "https://modrinth.com/mod/newmod",
+            }
+            with mock.patch.object(
+                mcm, "download_file", side_effect=lambda url, tp, **kw: tp.write_bytes(valid_zip)
+            ):
+                ok = mcm.install_files_batch(
+                    [spec], cat_state["items"], cfg, require_all=True, cat_state=cat_state
+                )
+
+            self.assertTrue(ok)
+            self.assertFalse(cat_state["cf_checked"])
+            self.assertFalse(cat_state["checked"])
+            self.assertTrue(cat_state["mr_checked"])
+
+    def test_dependency_resolution_ignores_title_only_match(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = _make_cfg(Path(td))
+            cfg.directory.mkdir(parents=True, exist_ok=True)
+            unrelated = cfg.directory / "unrelated.jar"
+            unrelated.write_bytes(
+                _make_zip_bytes(
+                    {"fabric.mod.json": json.dumps({"id": "different_mod", "name": "Shared Lib", "version": "1.0"})}
+                )
+            )
+            local_unrelated = mcm.build_item_entry(unrelated, cfg, compute_hashes=False)
+            root = {
+                "platform": "modrinth",
+                "project_id": "projA",
+                "version_id": "verA",
+                "page_url": "https://modrinth.com/mod/a",
+                "raw_deps": [{"project_id": "projLib", "version_id": None}],
+            }
+
+            def fake_http(url: str, **kwargs: object) -> object:
+                if "/v2/projects?" in url:
+                    return [{"id": "projLib", "slug": "shared-lib", "title": "Shared Lib"}]
+                if "/v2/project/projLib/version?" in url:
+                    return [
+                        {
+                            "id": "verLib1",
+                            "project_id": "projLib",
+                            "version_number": "1.0",
+                            "version_type": "release",
+                            "date_published": "2026-01-01T00:00:00Z",
+                            "game_versions": ["1.21.4"],
+                            "loaders": ["fabric"],
+                            "files": [{"primary": True, "filename": "shared-lib.jar", "url": "https://x/shared-lib.jar", "hashes": {}}],
+                        }
+                    ]
+                raise AssertionError(url)
+
+            with mock.patch.object(mcm, "http_json", side_effect=fake_http):
+                installed, missing, unavail = mcm.resolve_required_dependencies(root, [local_unrelated], cfg)
+
+            self.assertEqual(installed, [])
+            self.assertEqual(unavail, [])
+            self.assertEqual(len(missing), 1)
+            self.assertIsNone(missing[0].get("replaces_path"))
+
+    def test_matching_pinned_dep_still_checks_mc_and_loader_compatibility(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = _make_cfg(Path(td))
+            cfg.directory.mkdir(parents=True, exist_ok=True)
+            jar = cfg.directory / "lib-pin.jar"
+            jar.write_bytes(b"pinned-wrong-mc")
+            local_dep = mcm.build_item_entry(jar, cfg, compute_hashes=False)
+            local_dep["modrinth"] = {
+                "project_id": "projB",
+                "installed_version_id": "pin123",
+                "version_id": "pin123",
+                "installed_compat": False,
+                "status": "no_update",
+            }
+            ok_cached, reason_cached = mcm._check_local_dep_compatibility(local_dep, "modrinth", "pin123", cfg)
+            self.assertFalse(ok_cached)
+            self.assertIn("incompatible", reason_cached or "")
+
+            # Hash-lookup path also checks MC/loader compatibility when ID matches.
+            local_unchecked = mcm.build_item_entry(jar, cfg, compute_hashes=False)
+            incompat_ver = {
+                "id": "pin123",
+                "version_number": "1.0",
+                "game_versions": ["1.20.1"],
+                "loaders": ["forge"],
+            }
+            with mock.patch.object(mcm, "http_json", return_value=incompat_ver):
+                ok_hash, reason_hash = mcm._check_local_dep_compatibility(local_unchecked, "modrinth", "pin123", cfg)
+            self.assertFalse(ok_hash)
+            self.assertIn("not tagged", reason_hash or "")
+
+    def test_installing_pinned_dep_invalidates_its_own_platform_checked_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = _make_cfg(Path(td))
+            cfg.directory.mkdir(parents=True, exist_ok=True)
+            valid_zip = _make_zip_bytes({"fabric.mod.json": json.dumps({"id": "pinnedlib", "version": "1.0"})})
+            cat_state = {
+                "items": [],
+                "loaded": True,
+                "checked": True,
+                "mr_checked": True,
+                "cf_checked": True,
+                "mr_error": None,
+                "cf_error": None,
+            }
+            spec = {
+                "platform": "modrinth",
+                "project_id": "p_lib",
+                "version_id": "v_old_pin",
+                "name": "PinnedLib",
+                "version_label": "1.0",
+                "release_type": "release",
+                "game_versions": ["1.21.4"],
+                "loaders": ["fabric"],
+                "filename": "pinnedlib-1.0.jar",
+                "download_url": "https://example.com/pinnedlib-1.0.jar",
+                "page_url": "https://modrinth.com/mod/pinnedlib",
+                "is_pinned": True,
+            }
+            with mock.patch.object(
+                mcm, "download_file", side_effect=lambda url, tp, **kw: tp.write_bytes(valid_zip)
+            ):
+                ok = mcm.install_files_batch(
+                    [spec], cat_state["items"], cfg, require_all=True, cat_state=cat_state
+                )
+
+            self.assertTrue(ok)
+            self.assertFalse(cat_state["mr_checked"])
+            self.assertFalse(cat_state["cf_checked"])
+            self.assertFalse(cat_state["checked"])
+
+
+class TestV1Features(unittest.TestCase):
+    def test_persistent_config_pins_and_ignores_never_store_api_key(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mc_dir = Path(td) / ".minecraft"
+            cfg_data = mcm.load_instance_config(mc_dir)
+            cfg_data["mc_version"] = "1.21.4"
+            cfg_data["modrinth_loader"] = "fabric"
+            cfg_data["pinned_versions"]["modrinth:projA"] = "ver1"
+            cfg_data["ignored_items"].append("local-mod.jar")
+            mcm.save_instance_config(mc_dir, cfg_data)
+
+            raw_text = (mc_dir / mcm.MCM_CONFIG_FILENAME).read_text(encoding="utf-8")
+            self.assertNotIn("CURSEFORGE_API_KEY", raw_text)
+            loaded = mcm.load_instance_config(mc_dir)
+            self.assertEqual(loaded["mc_version"], "1.21.4")
+
+            item = {
+                "filename": "local-mod.jar",
+                "item_id": "localmod",
+                "modrinth": {"project_id": "projA"},
+                "curseforge": None,
+            }
+            self.assertTrue(mcm.is_item_ignored(item, loaded))
+            self.assertEqual(mcm.get_item_pin(item, "modrinth", loaded), "ver1")
+
+    def test_backup_manifest_restore_and_rollback_on_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mc_dir = Path(td) / ".minecraft"
+            mods = mc_dir / "mods"
+            mods.mkdir(parents=True)
+            bkp_root = mc_dir / "MCM_BACKUPS"
+            snap_dir = mcm.create_unique_backup_dir(bkp_root, "mods_modrinth")
+
+            # Simulate an update that replaced mod-a-1.0 -> mod-a-2.0 and added libdep-1.0.
+            (snap_dir / "mod-a-1.0.jar").write_bytes(b"v1")
+            (mods / "mod-a-2.0.jar").write_bytes(b"v2")
+            (mods / "libdep-1.0.jar").write_bytes(b"dep1")
+            mcm.write_backup_manifest(
+                snap_dir,
+                "mods",
+                "update_modrinth",
+                mods,
+                [
+                    {
+                        "action": "replaced",
+                        "original_path": str(mods / "mod-a-1.0.jar"),
+                        "installed_path": str(mods / "mod-a-2.0.jar"),
+                        "backup_file": "mod-a-1.0.jar",
+                    },
+                    {
+                        "action": "added",
+                        "original_path": None,
+                        "installed_path": str(mods / "libdep-1.0.jar"),
+                        "backup_file": None,
+                    },
+                ],
+            )
+            snaps = mcm.list_backup_snapshots(bkp_root)
+            self.assertEqual(len(snaps), 1)
+            ok, msg, warns = mcm.restore_backup_snapshot(snaps[0], bkp_root)
+            self.assertTrue(ok, msg)
+            self.assertEqual(warns, [])
+            self.assertEqual((mods / "mod-a-1.0.jar").read_bytes(), b"v1")
+            self.assertFalse((mods / "mod-a-2.0.jar").exists())
+            self.assertFalse((mods / "libdep-1.0.jar").exists())
+
+            # Rollback test: 2nd entry references missing backup file -> 1st entry change is undone!
+            bad_snap = mcm.create_unique_backup_dir(bkp_root, "mods_bad")
+            (bad_snap / "real.jar").write_bytes(b"orig")
+            (mods / "current.jar").write_bytes(b"curr")
+            mcm.write_backup_manifest(
+                bad_snap,
+                "mods",
+                "bad_op",
+                mods,
+                [
+                    {
+                        "action": "replaced",
+                        "original_path": str(mods / "real.jar"),
+                        "installed_path": str(mods / "current.jar"),
+                        "backup_file": "real.jar",
+                    },
+                    {
+                        "action": "replaced",
+                        "original_path": str(mods / "missing.jar"),
+                        "installed_path": None,
+                        "backup_file": "does-not-exist.jar",
+                    },
+                ],
+            )
+            bad_meta = next(s for s in mcm.list_backup_snapshots(bkp_root) if s["path"] == bad_snap)
+            ok_bad, _, _ = mcm.restore_backup_snapshot(bad_meta, bkp_root)
+            self.assertFalse(ok_bad)
+            self.assertEqual((mods / "current.jar").read_bytes(), b"curr")
+            self.assertFalse((mods / "real.jar").exists())
+
+            # Traversal protection in manifest backup_file.
+            trav_snap = mcm.create_unique_backup_dir(bkp_root, "mods_trav")
+            mcm.write_backup_manifest(
+                trav_snap,
+                "mods",
+                "evil",
+                mods,
+                [
+                    {
+                        "action": "replaced",
+                        "original_path": str(mods / "x.jar"),
+                        "installed_path": None,
+                        "backup_file": "../../escape.jar",
+                    }
+                ],
+            )
+            trav_meta = next(s for s in mcm.list_backup_snapshots(bkp_root) if s["path"] == trav_snap)
+            ok_trav, msg_trav, _ = mcm.restore_backup_snapshot(trav_meta, bkp_root)
+            self.assertFalse(ok_trav)
+            self.assertIn("Unsafe", msg_trav)
+
+            # Prune keeps newest 1 snapshot.
+            removed, _ = mcm.prune_backup_snapshots(bkp_root, keep_newest=1)
+            self.assertEqual(removed, 2)
+            self.assertEqual(len(mcm.list_backup_snapshots(bkp_root)), 1)
+
+    def test_doctor_detects_duplicates_loader_mismatch_corrupt_and_part(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mc_dir = Path(td) / ".minecraft"
+            mods = mc_dir / "mods"
+            mods.mkdir(parents=True)
+            (mods / "dup1.jar").write_bytes(
+                _make_zip_bytes({"fabric.mod.json": json.dumps({"id": "sameid", "version": "1.0"})})
+            )
+            (mods / "dup2.jar").write_bytes(
+                _make_zip_bytes({"fabric.mod.json": json.dumps({"id": "sameid", "version": "1.1"})})
+            )
+            (mods / "forgeonly.jar").write_bytes(
+                _make_zip_bytes({"META-INF/mods.toml": '[[mods]]\nmodId="fmod"\nversion="1.0"\n'})
+            )
+            (mods / "corrupt.jar").write_bytes(b"broken")
+            (mods / ".mcm_tmp_123.part").write_bytes(b"partial")
+            (mods / "ignored.jar.disabled").write_bytes(b"disabled")
+
+            settings = mcm.resolve_startup_settings(
+                minecraft_dir_override=mc_dir,
+                mc_version_override="1.21.4",
+                loader_override="fabric",
+                noninteractive=True,
+            )
+            rep = mcm.run_doctor(settings)
+            msgs = " | ".join(i["message"] for i in rep["issues"])
+            self.assertIn("Duplicate mod ID", msgs)
+            self.assertIn("Loader mismatch", msgs)
+            self.assertIn(".part", msgs)
+            self.assertGreaterEqual(rep["errors"], 3)
+            self.assertEqual(rep["disabled_count"], 1)
+
+    def test_toggle_item_enabled_and_options_txt_sync(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = _make_cfg(Path(td), key="resourcepacks")
+            mc_dir = cfg.directory.parent
+            cfg.directory.mkdir(parents=True, exist_ok=True)
+            pack = cfg.directory / "CoolPack.zip"
+            pack.write_bytes(_make_zip_bytes({"pack.mcmeta": json.dumps({"pack": {"pack_format": 42}})}))
+            opts = mc_dir / "options.txt"
+            opts.write_text('resourcePacks:["vanilla","file/CoolPack.zip"]\n', encoding="utf-8")
+
+            item = mcm.build_item_entry(pack, cfg, compute_hashes=False)
+            ok, _ = mcm.toggle_item_enabled(item, cfg, mc_dir)
+            self.assertTrue(ok)
+            self.assertTrue(item["disabled"])
+            self.assertEqual(item["filename"], "CoolPack.zip.disabled")
+            self.assertNotIn("file/CoolPack.zip", opts.read_text(encoding="utf-8"))
+
+            ok2, _ = mcm.toggle_item_enabled(item, cfg, mc_dir)
+            self.assertTrue(ok2)
+            self.assertFalse(item["disabled"])
+            self.assertEqual(item["filename"], "CoolPack.zip")
+            self.assertIn("file/CoolPack.zip", opts.read_text(encoding="utf-8"))
+
+    def test_parse_update_selection_supports_include_and_exclude(self) -> None:
+        self.assertEqual(mcm.parse_update_selection("1,3", 4), [1, 3])
+        self.assertEqual(mcm.parse_update_selection("2-4", 5), [2, 3, 4])
+        self.assertEqual(mcm.parse_update_selection("-2", 4), [1, 3, 4])
+        self.assertEqual(mcm.parse_update_selection("-1,-3", 3), [2])
+        self.assertIsNone(mcm.parse_update_selection("-1,-2", 2))
+        self.assertIsNone(mcm.parse_update_selection("9", 3))
+
+    def test_mrpack_export_import_and_traversal_rejection(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mc_dir = Path(td) / ".minecraft"
+            mods = mc_dir / "mods"
+            mods.mkdir(parents=True)
+            jar_bytes = _make_zip_bytes({"fabric.mod.json": json.dumps({"id": "demo", "version": "1.0"})})
+            jar = mods / "demo-1.0.jar"
+            jar.write_bytes(jar_bytes)
+            sha512 = hashlib.sha512(jar_bytes).hexdigest()
+            sha1 = hashlib.sha1(jar_bytes).hexdigest()
+
+            settings = mcm.resolve_startup_settings(
+                minecraft_dir_override=mc_dir,
+                mc_version_override="1.21.4",
+                loader_override="fabric",
+                noninteractive=True,
+            )
+            out_pack = Path(td) / "export.mrpack"
+
+            def fake_mr(url: str, method: str = "GET", payload: object = None, **kw: object) -> object:
+                if url.endswith("/version_files"):
+                    return {
+                        sha512: {
+                            "files": [
+                                {
+                                    "hashes": {"sha512": sha512, "sha1": sha1},
+                                    "url": "https://cdn.example.com/demo-1.0.jar",
+                                    "size": len(jar_bytes),
+                                }
+                            ]
+                        }
+                    }
+                raise AssertionError(url)
+
+            with mock.patch.object(mcm, "http_json", side_effect=fake_mr):
+                ok_exp, _, summary = mcm.export_mrpack(settings, out_pack)
+            self.assertTrue(ok_exp)
+            self.assertEqual(summary["indexed"], 1)
+            self.assertTrue(out_pack.is_file())
+
+            # Import into a fresh instance and confirm undo snapshot works.
+            mc_dir2 = Path(td) / ".minecraft2"
+            settings2 = mcm.resolve_startup_settings(
+                minecraft_dir_override=mc_dir2,
+                mc_version_override="1.21.4",
+                loader_override="fabric",
+                noninteractive=True,
+            )
+            with mock.patch.object(
+                mcm, "download_file", side_effect=lambda url, tp, **kw: tp.write_bytes(jar_bytes)
+            ):
+                ok_imp, _ = mcm.import_mrpack(out_pack, settings2)
+            self.assertTrue(ok_imp)
+            self.assertTrue((mc_dir2 / "mods" / "demo-1.0.jar").is_file())
+            self.assertEqual(len(mcm.list_backup_snapshots(settings2.backup_root)), 1)
+
+            # Reject path traversal inside .mrpack.
+            evil_pack = Path(td) / "evil.mrpack"
+            evil_index = {
+                "formatVersion": 1,
+                "game": "minecraft",
+                "files": [{"path": "../../evil.jar", "downloads": ["https://x/e.jar"], "hashes": {}}],
+                "dependencies": {"minecraft": "1.21.4"},
+            }
+            evil_pack.write_bytes(_make_zip_bytes({"modrinth.index.json": json.dumps(evil_index)}))
+            ok_evil, msg_evil = mcm.import_mrpack(evil_pack, settings2)
+            self.assertFalse(ok_evil)
+            self.assertIn("unsafe", msg_evil.lower())
+
+    def test_ui_helpers_tree_progress_banner_and_cli_parser(self) -> None:
+        tree = {
+            "label": "Sodium 0.6.13",
+            "children": [
+                {"label": "Fabric API 0.115.0", "status": "[installed]", "children": []},
+                {
+                    "label": "Indium 1.0.35",
+                    "status": "[+ will install]",
+                    "children": [{"label": "Fabric Rendering", "status": "[installed]", "children": []}],
+                },
+            ],
+        }
+        lines = mcm.format_dependency_tree(tree)
+        self.assertEqual(len(lines), 4)
+        self.assertIn("Sodium 0.6.13", lines[0])
+
+        tracker = mcm.DownloadProgressTracker(4)
+        tracker.register_total("f1", 1000)
+        tracker.add_bytes(500)
+        tracker.mark_file_done()
+        bar_line = tracker.format_line(elapsed=1.0)
+        self.assertIn("50%", bar_line)
+        self.assertIn("1/4 files", bar_line)
+
+        self.assertEqual(mcm._strip_html_basic("<b>Hi</b><br/>World &amp; MC"), "Hi\nWorld & MC")
+        self.assertEqual(mcm.format_bytes(1536), "1.5 KB")
+
+        parser = mcm.build_cli_parser()
+        args = parser.parse_args(["update", "--category", "mods", "--platform", "modrinth", "--dry-run"])
+        self.assertEqual((args.command, args.dry_run), ("update", True))
+
+        with tempfile.TemporaryDirectory() as td:
+            mc_dir = Path(td) / ".minecraft"
+            mc_dir.mkdir()
+            reg = Path(td) / "instances.json"
+            mcm.save_saved_instances([{"name": "MyPack", "path": str(mc_dir), "source": "Saved"}], reg)
+            found = mcm.discover_minecraft_instances(reg)
+            self.assertTrue(any(i["name"] == "MyPack" for i in found))
+
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                rc = mcm.run_cli_command(parser.parse_args(["doctor", "--dir", str(mc_dir), "--mc", "1.21.4", "--json"]))
+            self.assertEqual(rc, 0)
+            parsed = json.loads(buf.getvalue())
+            self.assertEqual(parsed["errors"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -20,16 +20,19 @@ A **zero-dependency Python 3.10+ command-line manager** for updating, searching,
 ## Features
 
 - **Zero External Dependencies** — Runs on the Python standard library alone (`pip install` not needed).
-- **Dual-Platform Support** — Checks, searches, and downloads from **Modrinth** (no API key required) and **CurseForge** (optional free API key) in parallel with chunked batch requests and paginated relevance-ranked search.
+- **Dual-Platform Support** — Checks, searches, and downloads from **Modrinth** (no API key required) and **CurseForge** (optional free API key) in parallel with chunked batch requests, paginated relevance-ranked search, changelogs/details (`i #`), and version picking/downgrades (`v #`).
 - **Exact File Matching** — Identifies installed files using streaming **SHA-512** hashes on Modrinth and **MurmurHash2** fingerprints (seed `1`, whitespace-stripped) on CurseForge, with size/hash disambiguation for fingerprint collisions.
 - **Full Mod Metadata Support** — Reads `fabric.mod.json`, `quilt.mod.json`, `META-INF/neoforge.mods.toml`, `META-INF/mods.toml` (including multi-mod JARs and `${file.jarVersion}` from `MANIFEST.MF`), and `pack.mcmeta` (`pack_format`, `supported_formats`, `min_format`/`max_format`).
-- **Automatic Dependency Resolution** — Walks required dependencies breadth-first (including transitive chains through already-installed mods), honors pinned versions, detects version conflicts, and checks dependencies on both new installs and updates.
-- **Transactional Downloads & Rollback** — Downloads into unique `.part` files, checks `Content-Length`, hashes, and ZIP/JAR archive integrity, aborts batches cleanly if a required download fails, refuses to overwrite unrelated files during updates, and rolls back automatically on swap failure.
-- **Collision-Safe Timestamped Backups** — Moves replaced files, install overwrites, and safe-deleted items into `.minecraft/MCM_BACKUPS/<category>_<action>_<timestamp>/` using microsecond-precision unique names.
-- **Release Channel Control** — Supports `RELEASE_CHANNEL = "release"` (default), `"beta"`, or `"alpha"`, filtering Modrinth and CurseForge update checks consistently.
-- **Isolated Category Workspaces & Live Sync** — Dedicated menus for Mods, Resource Packs, Data Packs (with `[w]` world switching), and Shader Packs automatically detect external file additions, removals, and changes.
-- **Readiness Report Dashboard** — Displays a color-coded progress bar separating updates, compatible-with-update, up-to-date, waiting-for-release, lookup/API errors, unknown files, and unzipped folder packs.
-- **Cross-Platform Detection & Safe Output** — Auto-detects `.minecraft` on Windows, macOS, and Linux (including Flatpak), respects `NO_COLOR`/non-TTY output, adapts to narrow terminals, and falls back to ASCII when stdout can't encode Unicode glyphs.
+- **Automatic Dependency Resolution & Tree View** — Walks required dependencies breadth-first (including transitive chains through installed and planned mods), honors pinned versions, detects version conflicts, never trusts display-name-only matches, and renders a dependency tree before installing.
+- **Transactional Downloads & Selective Updates** — Downloads into unique `.part` files with a live progress bar, checks `Content-Length`, hashes, and ZIP/JAR integrity, supports choosing/skipping updates (`1,3,5`, `2-4`, `-2`) and dry-run preview (`d`), aborts batches cleanly if any download fails, refuses to overwrite unrelated files, and rolls back automatically on swap failure or Ctrl+C.
+- **Backups & Transactional Restore (`[b]`)** — Writes `mcm_manifest.json` inside `.minecraft/MCM_BACKUPS/<snapshot>/` recording replaced, added, and deleted files. List snapshot sizes/dates, restore full batches or individual files (with automatic `pre_restore_*` safety backups and rollback), and prune old snapshots.
+- **Health Check / Doctor (`[d]`)** — Diagnoses corrupt ZIP/JARs, duplicate mod IDs, Fabric/Forge/NeoForge loader mismatches, missing cached required dependencies, disabled counts, and leftover `.part` temp files (with cleanup).
+- **Instance / Profile Switcher (`[i]`)** — Auto-detects Vanilla, Prism Launcher, MultiMC, Modrinth App, and CurseForge instances, plus custom saved profiles.
+- **Modpack `.mrpack` Import & Export (`[m]`)** — Exports mods to Modrinth `.mrpack` v1 archives (with optional local overrides) and safely imports `.mrpack` archives transactionally with path-traversal protection and undo manifests.
+- **Persistent Settings, Pins & Ignores (`mcm_config.json`)** — Remembers instance path, MC version, loader, release channel, selected world datapacks folder, pinned versions, and ignored items *(without saving plaintext API keys)*.
+- **Enable / Disable Toggle (`[t]`)** — Toggles `.jar`, `.zip`, and folder packs using `.disabled` suffixes and keeps `options.txt` `resourcePacks` synced for resource packs.
+- **Direct CLI Commands** — Use `mcm.py` interactively or pass subcommands (`scan`, `update`, `search`, `doctor`, `backup`, `export`, `import`, `instances`) with `--json` and `--dry-run` flags.
+- **Polish & Cross-Platform Safety** — Compact ASCII banner + status strip, threaded API spinners, ANSI-aware boxed status tables, breadcrumbs (`Main › Mods › Search`), consistent `b`/`q`/`r` keys, `NO_COLOR`/non-TTY detection, and ASCII fallback when Unicode isn't supported.
 
 ---
 
@@ -119,17 +122,20 @@ To skip startup prompts or point MCM at a custom launcher instance / specific wo
 
 ```text
 ════════════════════════════════════════════════════════════════════
-  MINECRAFT 1.21.4 (FABRIC) CONTENT MANAGER
-  Root: C:\Users\YourName\AppData\Roaming\.minecraft
-  Backups: MCM_BACKUPS\
+  __  __  ____ __  __
+ |  \/  |/ ___|  \/  |
+ | |\/| | |   | |\/| |
+ | |  | | |___| |  | |
+ |_|  |_|\____|_|  |_|  Minecraft Content Manager
+  .minecraft • MC 1.21.4 • Fabric • 24 mods • CF: ON • release
 ════════════════════════════════════════════════════════════════════
   [1] Mods            (24 local)  mods\
   [2] Resource Packs  ( 8 local)  resourcepacks\
   [3] Data Packs      ( 3 local)  datapacks\
   [4] Shader Packs    ( 5 local)  shaderpacks\
-  [5] Exit
 
-  Select a category (1-5):
+  [b] Backups & Restore   [d] Doctor   [i] Instances   [m] Modpack (.mrpack)
+  [q] Quit
 ```
 
 ### Category Workspace Menu
@@ -138,7 +144,8 @@ Each category opens its own workspace:
 
 ```text
 ────────────────────────────────────────────────────────────────────
-  MODS MANAGER  (MC 1.21.4 • mods\)
+  Main › Mods
+  MODS MANAGER  (MC 1.21.4 • mods\ • release)
 ────────────────────────────────────────────────────────────────────
   [1] Check for Updates                  (Modrinth + CurseForge)
   [2] Update with Modrinth               (checks updates first)
@@ -146,21 +153,40 @@ Each category opens its own workspace:
   [4] Search Local Mods                  (24 installed)
   [5] Download New Mods                  (Mods only • 1.21.4)
   [6] Delete Local Mods                  (24 installed)
-  [7] Back to Main Menu
-
-  Select an option (1-7):
+  [t] Enable / Disable   [p] Pin / Ignore   [r] Refresh
+  [b] Back to Main Menu   [q] Quit
 ```
 
 | Option | What It Does |
 | :--- | :--- |
-| **[1] Check for Updates** | Hashes local files, queries Modrinth & CurseForge in parallel, and prints the color-coded readiness report with release badges (`[RELEASE]`, `[BETA]`, `[ALPHA]`). |
-| **[2] Update with Modrinth** | Shows a preview of planned updates and required dependencies, asks for confirmation, and atomically updates via Modrinth with collision checks, backup, and rollback. |
-| **[3] Update with CurseForge** | Same preview, dependency check, and rollback flow using CurseForge (requires API key). Flags projects with disabled third-party downloads or conflicts. |
-| **[4] Search Local** | Filter installed items by name, ID (including multi-mod sub-IDs), filename, version, or pack format. Type `all` to list everything. |
-| **[5] Download New** | Paginated (`n`/`p`) relevance-ranked search across Modrinth & CurseForge locked to the active category. Mods resolve required dependencies; resource/shader packs offer per-platform all-version fallback search. |
-| **[6] Delete Local** | Filter installed files or pack folders and select single items (`2`), lists (`1,3,5` or `1 3 5`), or ranges (`2-4`). Choose **Safe delete** (`b`, moves to `MCM_BACKUPS`), **Permanent delete** (`p`), or **Cancel** (`n`). |
-| **[w] Switch World** | *(Data Packs only)* Switch between discovered worlds under `saves/<World>/datapacks` and any global pack folders. |
-| **[7] Back to Main Menu** | Return to the category hub. |
+| **[1] / [r] Check for Updates** | Hashes local files, queries Modrinth & CurseForge in parallel (with a live spinner), and prints the color-coded readiness report. |
+| **[2] Update with Modrinth** | Preview updates & dependencies, pick all (`y`), subset (`1,3` / `2-4`), exclusions (`-2`), or dry-run (`d`), then apply atomically with progress bar, manifest, and rollback. |
+| **[3] Update with CurseForge** | Same flow using CurseForge (requires API key). |
+| **[4] Search Local** | Filter installed items by name, ID, filename, version, or pack format; type `all` for a boxed status table with quick version picking/downgrading. |
+| **[5] Download New** | Paginated (`n`/`p`) search across Modrinth & CurseForge with details/changelogs (`i #`), version picker (`v #`), and dependency tree preview. |
+| **[6] Delete Local** | Filter and delete items with Safe Delete (`b`, recorded in `mcm_manifest.json`) or Permanent Delete (`p`). |
+| **[t] Enable / Disable** | Toggle `.jar`/`.zip`/folder packs via `.disabled` suffixes (syncs `options.txt` for resource packs). |
+| **[p] Pin / Ignore** | Pin/hold current versions or ignore items during updates (saved in `mcm_config.json`). |
+| **[w] Switch World** | *(Data Packs only)* Switch between discovered worlds under `saves/<World>/datapacks` and global pack folders. |
+| **[b] / [q]** | Go back to the Main Menu or quit cleanly. |
+
+### Direct CLI Commands
+
+Run MCM non-interactively for scripts or quick checks:
+
+```bash
+python mcm.py scan --category mods --json
+python mcm.py update --category mods --platform modrinth --dry-run
+python mcm.py update --category mods --platform modrinth --all
+python mcm.py search sodium --category mods
+python mcm.py doctor --json
+python mcm.py backup list
+python mcm.py backup restore <snapshot_name>
+python mcm.py backup prune --keep 5
+python mcm.py export mypack.mrpack --include-local
+python mcm.py import mypack.mrpack --dry-run
+python mcm.py instances --json
+```
 
 ---
 
@@ -178,11 +204,13 @@ Each category opens its own workspace:
 - **Shader Packs:** `<minecraft_dir>/shaderpacks`
 
 ### Backup Layout
-Inside `<minecraft_dir>/MCM_BACKUPS/`, MCM creates timestamped folders only when files are actually moved:
-- `<category>_modrinth_<YYYY-MM-DD_HH-MM-SS>/` — old files replaced by Modrinth updates
-- `<category>_curseforge_<YYYY-MM-DD_HH-MM-SS>/` — old files replaced by CurseForge updates
-- `<category>_install_overwrite_<YYYY-MM-DD_HH-MM-SS>/` — existing files replaced during a new install
-- `<category>_deleted_<YYYY-MM-DD_HH-MM-SS>/` — files removed via Safe Delete
+Inside `<minecraft_dir>/MCM_BACKUPS/`, MCM creates timestamped folders with a `mcm_manifest.json` file tracking replaced, added, and deleted entries so snapshots can be cleanly restored or pruned from `[b] Backups & Restore`:
+- `<category>_modrinth_<YYYY-MM-DD_HH-MM-SS-us>/` — Modrinth updates (replaced + added files)
+- `<category>_curseforge_<YYYY-MM-DD_HH-MM-SS-us>/` — CurseForge updates (replaced + added files)
+- `<category>_install_overwrite_<YYYY-MM-DD_HH-MM-SS-us>/` — installs (replaced + added files)
+- `<category>_deleted_<YYYY-MM-DD_HH-MM-SS-us>/` — files removed via Safe Delete
+- `mrpack_import_<YYYY-MM-DD_HH-MM-SS-us>/` — files replaced/added during `.mrpack` imports
+- `pre_restore_<YYYY-MM-DD_HH-MM-SS-us>/` — automatic safety copy created before restoring any snapshot
 
 ---
 
