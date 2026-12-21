@@ -1697,7 +1697,7 @@ def _select_best_version(
 
 def check_modrinth(
     items: list[dict[str, Any]], cfg: ContentConfig
-) -> tuple[bool, list[str], dict[str, dict[str, Any]]]:
+) -> tuple[bool, list[str], dict[int, dict[str, Any]]]:
     """
     Batch-check local files against Modrinth using SHA-512 hashes (chunked).
     Returns `(fully_succeeded, warnings, results_by_item_id)` without mutating shared
@@ -2226,7 +2226,7 @@ def has_platform_update(info: dict[str, Any] | None) -> bool:
 
 def has_auto_update(info: dict[str, Any] | None) -> bool:
     """Return True if a platform record has an automatically downloadable update."""
-    return has_platform_update(info) and bool(info.get("download_url"))
+    return info is not None and has_platform_update(info) and bool(info.get("download_url"))
 
 
 def get_item_bucket(item: dict[str, Any], cat_state: dict[str, Any] | None = None) -> str:
@@ -3354,18 +3354,16 @@ def resolve_required_dependencies(
         for dep in pending_raw:
             pid = dep.get("project_id")
             vid = dep.get("version_id")
-            if pid is None and not vid:
-                unavailable_deps.append(
-                    {
-                        "name": "Unknown required dependency",
-                        "reason": "Dependency record omitted both project_id and version_id",
-                        "url": root_file_info.get("page_url", ""),
-                    }
-                )
-                continue
-
-            if pid is None and vid:
-                if platform == "modrinth":
+            if pid is None:
+                if not vid:
+                    unavailable_deps.append(
+                        {
+                            "name": "Unknown required dependency",
+                            "reason": "Dependency record omitted both project_id and version_id",
+                            "url": root_file_info.get("page_url", ""),
+                        }
+                    )
+                elif platform == "modrinth":
                     version_only_ids.append(str(vid))
                 else:
                     unavailable_deps.append(
