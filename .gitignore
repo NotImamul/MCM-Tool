@@ -1,0 +1,35 @@
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Environment variables / local secrets (e.g., CURSEFORGE_API_KEY)
+.env
+.env.*
+!.env.example
+
+# Testing / coverage artifacts
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Local backup folders (if MCM is pointed at this repo)
+MCM_BACKUPS/
+
+# Editor / IDE settings
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS-generated files
+.DS_Store
+Thumbs.db
+desktop.ini
