@@ -105,7 +105,7 @@ To skip startup prompts or point MCM at a custom launcher instance / specific wo
 | `TARGET_MC_VERSION` | `None` | Target Minecraft version string (e.g., `"1.21.4"`). `None` prompts on launch. |
 | `MODRINTH_LOADER` | `None` | Mod loader: `"fabric"`, `"neoforge"`, `"forge"`, or `"quilt"`. `None` prompts on launch (or press Enter to skip for packs/shaders only). |
 | `CURSEFORGE_LOADER_ID` | `None` | CurseForge loader ID (`1` Forge, `4` Fabric, `5` Quilt, `6` NeoForge). Auto-matched from `MODRINTH_LOADER`; conflicting pairs are rejected. |
-| `RELEASE_CHANNEL` | `"release"` | Preferred update channel: `"release"`, `"beta"`, or `"alpha"`. |
+| `RELEASE_CHANNEL` | `"release"` | Preferred update channel: `"release"`, `"beta"`, `"alpha"`, or `"latest"` (newest build regardless of type). |
 | `CURSEFORGE_API_KEY` | `os.environ.get("CURSEFORGE_API_KEY", "").strip()` | Reads from the environment variable by default. |
 | `CUSTOM_MINECRAFT_DIR` | `None` | Override the auto-detected `.minecraft` path (useful for custom launcher instances). |
 | `CUSTOM_DATAPACKS_DIR` | `None` | Override the datapacks folder (e.g., `r"C:\...\saves\MyWorld\datapacks"`). |

@@ -1847,6 +1847,50 @@ class TestV1Features(unittest.TestCase):
                 skipped = mcm.confirm_or_customize_launch(updated)
             self.assertEqual(skipped.mc_version, "1.21.5")
 
+    def test_latest_release_channel_picks_newest_of_any_type(self) -> None:
+        self.assertEqual(mcm.resolve_release_channel("latest"), "latest")
+        self.assertEqual(
+            set(mcm.get_allowed_release_types("latest")),
+            {"release", "beta", "alpha"},
+        )
+        versions = [
+            {"id": "r1", "version_type": "release", "date_published": "2026-01-01T00:00:00Z"},
+            {"id": "b1", "version_type": "beta", "date_published": "2026-03-01T00:00:00Z"},
+            {"id": "a1", "version_type": "alpha", "date_published": "2026-05-01T00:00:00Z"},
+        ]
+        chosen, used_fb = mcm._select_best_version(
+            versions, "date_published", lambda v: v["version_type"], "latest"
+        )
+        self.assertIsNotNone(chosen)
+        assert chosen is not None
+        self.assertEqual(chosen["id"], "a1")
+        self.assertFalse(used_fb)
+
+        with mock.patch("builtins.input", return_value="4"):
+            self.assertEqual(mcm.prompt_for_release_channel("release"), "latest")
+
+    def test_lenient_metadata_json_handles_newlines_comments_and_trailing_commas(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = _make_cfg(Path(td), key="mods")
+            cfg.directory.mkdir(parents=True, exist_ok=True)
+            quirky_fabric = (
+                '{\n'
+                '  // comment like Gson\n'
+                '  "id": "entity_model_features",\n'
+                '  "name": "Entity Model Features",\n'
+                '  "version": "3.3.17",\n'
+                '  "description": "Line 1\nLine 2 with https://example.com",\n'
+                '  "provides": ["emf",],\n'
+                '}\n'
+            )
+            jar = cfg.directory / "emf.jar"
+            jar.write_bytes(_make_zip_bytes({"fabric.mod.json": quirky_fabric}))
+            meta = mcm.read_item_metadata(jar, cfg)
+            self.assertIsNone(meta["meta_error"])
+            self.assertEqual(meta["item_id"], "entity_model_features")
+            self.assertEqual(meta["version"], "3.3.17")
+            self.assertEqual(meta["provides"], ["emf"])
+
 
 if __name__ == "__main__":
     unittest.main()

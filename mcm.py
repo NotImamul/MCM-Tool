@@ -82,6 +82,7 @@ CURSEFORGE_LOADER_ID: int | None = None
 #   "release" = stable releases only (recommended)
 #   "beta"    = releases and betas
 #   "alpha"   = releases, betas, and alphas
+#   "latest"  = newest available build regardless of release type
 RELEASE_CHANNEL: str = "release"
 
 # SIDENOTE (CurseForge API Key):
@@ -127,6 +128,7 @@ CHANNEL_ALLOWED_TYPES: dict[str, tuple[str, ...]] = {
     "release": ("release",),
     "beta": ("release", "beta"),
     "alpha": ("release", "beta", "alpha"),
+    "latest": ("release", "beta", "alpha"),
 }
 SHADER_MODRINTH_LOADERS: tuple[str, ...] = ("iris", "optifine", "canvas", "vanilla")
 MC_VERSION_RE = re.compile(
@@ -1565,16 +1567,17 @@ def prompt_for_mc_version(current: str | None = None) -> str:
 
 def prompt_for_release_channel(current: str = "release") -> str:
     """Prompt interactively for the preferred update release channel."""
-    options = [("1", "release"), ("2", "beta"), ("3", "alpha")]
+    options = [("1", "release"), ("2", "beta"), ("3", "alpha"), ("4", "latest")]
     print(f"\n  Select release channel (current: {current}):")
     print(
         f"    {c('[1]', Color.GREEN, Color.BOLD)} release (stable)   "
         f"{c('[2]', Color.YELLOW, Color.BOLD)} beta   "
-        f"{c('[3]', Color.MAGENTA, Color.BOLD)} alpha"
+        f"{c('[3]', Color.MAGENTA, Color.BOLD)} alpha   "
+        f"{c('[4]', Color.CYAN, Color.BOLD)} latest (any)"
     )
     while True:
         try:
-            pick = input(c(f"  Channel (1-3, Enter to keep {current}): ", Color.BOLD)).strip().lower()
+            pick = input(c(f"  Channel (1-4, Enter to keep {current}): ", Color.BOLD)).strip().lower()
         except (KeyboardInterrupt, EOFError):
             print()
             sys.exit(0)
@@ -1583,7 +1586,7 @@ def prompt_for_release_channel(current: str = "release") -> str:
         matched = next((opt[1] for opt in options if pick in opt), None)
         if matched:
             return matched
-        print(c("  Invalid choice. Enter 1-3 or channel name.", Color.YELLOW))
+        print(c("  Invalid choice. Enter 1-4 or channel name.", Color.YELLOW))
 
 
 def apply_settings_change(
@@ -2259,6 +2262,88 @@ def _strip_disabled_suffix(name: str) -> str:
     return name
 
 
+def _strip_json_comments_and_trailing_commas(text: str) -> str:
+    """Clean JSON5/Gson-style comments and trailing commas outside quoted strings."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    in_str = False
+    escaped = False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+        elif ch == "/" and i + 1 < n and text[i + 1] == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+        elif ch == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                i += 1
+            i += 2
+        else:
+            out.append(ch)
+            i += 1
+
+    # Remove trailing commas before } or ] outside quoted strings.
+    cleaned = "".join(out)
+    res: list[str] = []
+    i = 0
+    n = len(cleaned)
+    in_str = False
+    escaped = False
+    while i < n:
+        ch = cleaned[i]
+        if in_str:
+            res.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            res.append(ch)
+            i += 1
+        elif ch == ",":
+            j = i + 1
+            while j < n and cleaned[j] in " \t\r\n":
+                j += 1
+            if j < n and cleaned[j] in "}]":
+                i += 1
+                continue
+            res.append(ch)
+            i += 1
+        else:
+            res.append(ch)
+            i += 1
+    return "".join(res)
+
+
+def _parse_lenient_json(text: str) -> Any:
+    """Parse JSON tolerating unescaped control chars, comments, and trailing commas (like Gson)."""
+    try:
+        return json.loads(text, strict=False)
+    except json.JSONDecodeError:
+        return json.loads(_strip_json_comments_and_trailing_commas(text), strict=False)
+
+
 def read_item_metadata(file_path: Path, cfg: ContentConfig) -> dict[str, Any]:
     """
     Read display name, internal ID(s), version, loader tags, pack format info, and any
@@ -2282,7 +2367,7 @@ def read_item_metadata(file_path: Path, cfg: ContentConfig) -> dict[str, Any]:
             mcmeta = file_path / "pack.mcmeta"
             if mcmeta.exists():
                 try:
-                    meta = json.loads(mcmeta.read_text(encoding="utf-8-sig"))
+                    meta = _parse_lenient_json(mcmeta.read_text(encoding="utf-8-sig", errors="replace"))
                     if not isinstance(meta, dict):
                         result["meta_error"] = "Invalid pack.mcmeta: expected JSON object"
                         return result
@@ -2313,7 +2398,7 @@ def read_item_metadata(file_path: Path, cfg: ContentConfig) -> dict[str, Any]:
                 result["mod_loaders"] = detected_loaders
 
                 if "fabric.mod.json" in names:
-                    meta = json.loads(zf.read("fabric.mod.json").decode("utf-8-sig"))
+                    meta = _parse_lenient_json(zf.read("fabric.mod.json").decode("utf-8-sig", errors="replace"))
                     if not isinstance(meta, dict):
                         result["meta_error"] = "Invalid fabric.mod.json: expected JSON object"
                         return result
@@ -2336,7 +2421,7 @@ def read_item_metadata(file_path: Path, cfg: ContentConfig) -> dict[str, Any]:
                     return result
 
                 if "quilt.mod.json" in names:
-                    meta = json.loads(zf.read("quilt.mod.json").decode("utf-8-sig"))
+                    meta = _parse_lenient_json(zf.read("quilt.mod.json").decode("utf-8-sig", errors="replace"))
                     if not isinstance(meta, dict):
                         result["meta_error"] = "Invalid quilt.mod.json: expected JSON object"
                         return result
@@ -2419,7 +2504,7 @@ def read_item_metadata(file_path: Path, cfg: ContentConfig) -> dict[str, Any]:
         try:
             with zipfile.ZipFile(file_path, "r") as zf:
                 if "pack.mcmeta" in zf.namelist():
-                    meta = json.loads(zf.read("pack.mcmeta").decode("utf-8-sig"))
+                    meta = _parse_lenient_json(zf.read("pack.mcmeta").decode("utf-8-sig", errors="replace"))
                     if not isinstance(meta, dict):
                         result["meta_error"] = "Invalid pack.mcmeta: expected JSON object"
                         return result
@@ -2769,11 +2854,15 @@ def _select_best_version(
     allow_unstable_fallback: bool = False,
 ) -> tuple[dict[str, Any] | None, bool]:
     """
-    Pick the newest version respecting `channel` (`release` / `beta` / `alpha`).
+    Pick the newest version respecting `channel` (`release` / `beta` / `alpha` / `latest`).
     Returns `(chosen_version_or_None, used_unstable_fallback)`.
     """
     if not versions:
         return None, False
+
+    if (channel or "").lower() == "latest":
+        ranked = sorted(versions, key=lambda v: v.get(date_key) or "", reverse=True)
+        return ranked[0], False
 
     allowed = set(get_allowed_release_types(channel))
     preferred = [v for v in versions if str(type_getter(v) or "release").lower() in allowed]
