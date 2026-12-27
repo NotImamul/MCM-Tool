@@ -30,8 +30,10 @@ Quick Start:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ctypes
 import hashlib
+import io
 import json
 import os
 import re
@@ -1027,6 +1029,8 @@ def list_backup_snapshots(backup_root: Path) -> list[dict[str, Any]]:
             inferred_cat = d.name.split("_", 1)[0]
             try:
                 for child in sorted(d.iterdir(), key=lambda p: p.name.lower()):
+                    if child.name == BACKUP_MANIFEST_FILENAME:
+                        continue
                     entries.append(
                         {
                             "action": "replaced",
@@ -3857,11 +3861,27 @@ def search_installed_items(
                 cf_pid = (chosen.get("curseforge") or {}).get("mod_id")
                 if mr_pid:
                     choose_version_and_install(
-                        "modrinth", mr_pid, chosen["name"], chosen["modrinth"].get("url", ""), items, cfg, cat_state=cat_state, replaces_item=chosen
+                        "modrinth",
+                        mr_pid,
+                        chosen["name"],
+                        chosen["modrinth"].get("url", ""),
+                        items,
+                        cfg,
+                        cat_state=cat_state,
+                        replaces_item=chosen,
+                        cfg_data=cfg_data,
                     )
                 elif cf_pid:
                     choose_version_and_install(
-                        "curseforge", cf_pid, chosen["name"], chosen["curseforge"].get("url", ""), items, cfg, cat_state=cat_state, replaces_item=chosen
+                        "curseforge",
+                        cf_pid,
+                        chosen["name"],
+                        chosen["curseforge"].get("url", ""),
+                        items,
+                        cfg,
+                        cat_state=cat_state,
+                        replaces_item=chosen,
+                        cfg_data=cfg_data,
                     )
                 else:
                     print(c("  [!] Run Check for Updates first to link this file to Modrinth/CurseForge.\n", Color.YELLOW))
@@ -4730,6 +4750,7 @@ def resolve_required_dependencies(
     cfg: ContentConfig,
     planned_project_ids: set[str | int] | None = None,
     planned_versions: dict[str | int, dict[str, Any]] | None = None,
+    cfg_data: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     """
     Walk the required dependency graph breadth-first:
@@ -4982,6 +5003,31 @@ def resolve_required_dependencies(
                     installed_deps.append({"name": meta["name"], "local_item": local_match})
                     installed_to_traverse.append(local_match)
                 elif is_compat is False:
+                    if is_item_ignored(local_match, cfg_data):
+                        unavailable_deps.append(
+                            {
+                                "name": meta["name"],
+                                "reason": (
+                                    f"Required upgrade blocked: '{local_match['name']}' is ignored "
+                                    f"in {MCM_CONFIG_FILENAME} ({incompat_reason})"
+                                ),
+                                "url": meta["url"],
+                            }
+                        )
+                        continue
+                    pin_val = get_item_pin(local_match, platform, cfg_data)
+                    if pin_val:
+                        unavailable_deps.append(
+                            {
+                                "name": meta["name"],
+                                "reason": (
+                                    f"Required upgrade blocked: '{local_match['name']}' is pinned "
+                                    f"to {pin_val} in {MCM_CONFIG_FILENAME} ({incompat_reason})"
+                                ),
+                                "url": meta["url"],
+                            }
+                        )
+                        continue
                     spec["replaces_item"] = local_match
                     spec["incompat_reason"] = incompat_reason
                     missing_specs.append(spec)
@@ -5398,6 +5444,7 @@ def install_search_result(
     items: list[dict[str, Any]],
     cfg: ContentConfig,
     cat_state: dict[str, Any] | None = None,
+    cfg_data: dict[str, Any] | None = None,
 ) -> None:
     """Preview release info, compatibility, and dependencies before installing."""
     platform = result["platform"]
@@ -5475,7 +5522,7 @@ def install_search_result(
         )
 
     installed_deps, missing_deps, unavailable_deps = resolve_required_dependencies(
-        file_info, items, cfg
+        file_info, items, cfg, cfg_data=cfg_data
     )
 
     badge = format_release_badge(file_info["release_type"])
@@ -5683,7 +5730,11 @@ def run_catalog_search(
     return combined, len(mr_results), len(cf_results)
 
 
-def search_and_install_category(cfg: ContentConfig, cat_state: dict[str, Any]) -> None:
+def search_and_install_category(
+    cfg: ContentConfig,
+    cat_state: dict[str, Any],
+    cfg_data: dict[str, Any] | None = None,
+) -> None:
     """Interactive paginated catalog search & transactional downloader locked to `cfg`."""
     sync_category_items(cfg, cat_state)
     items: list[dict[str, Any]] = cat_state["items"]
@@ -5899,6 +5950,7 @@ def search_and_install_category(cfg: ContentConfig, cat_state: dict[str, Any]) -
                             cfg,
                             cat_state=cat_state,
                             replaces_item=replaces,
+                            cfg_data=cfg_data,
                         )
                     else:
                         print(c(f"  Enter e.g. 'v 1' (1-{len(results)}).", Color.YELLOW))
@@ -5906,7 +5958,9 @@ def search_and_install_category(cfg: ContentConfig, cat_state: dict[str, Any]) -
 
                 num = parse_positive_int(pick)
                 if num is not None and 1 <= num <= len(results):
-                    install_search_result(results[num - 1], items, cfg, cat_state=cat_state)
+                    install_search_result(
+                        results[num - 1], items, cfg, cat_state=cat_state, cfg_data=cfg_data
+                    )
                 else:
                     print(
                         c(
@@ -5953,20 +6007,38 @@ def update_items_from_platform(
     dry_run: bool = False,
     auto_confirm: bool = False,
     cfg_data: dict[str, Any] | None = None,
-) -> None:
+) -> dict[str, Any]:
     """
     Preview, selectively choose, resolve required mod dependencies, and atomically apply
     updates from `platform` ('modrinth' or 'curseforge') with collision protection,
     progress bar, backup manifest, and full rollback.
+    Returns a structured summary dict suitable for CLI exit codes and `--json` output.
     """
     sync_category_items(cfg, cat_state)
     plat_checked_key = "mr_checked" if platform == "modrinth" else "cf_checked"
     if not cat_state.get(plat_checked_key):
         run_update_check(cfg, cat_state)
 
+    summary: dict[str, Any] = {
+        "platform": platform,
+        "category": cfg.key,
+        "mc_version": cfg.mc_version,
+        "release_channel": cfg.release_channel,
+        "dry_run": dry_run,
+        "status": "no_updates",
+        "updated": [],
+        "deps_installed": [],
+        "planned": [],
+        "planned_deps": [],
+        "unavailable_deps": [],
+        "failed": [],
+        "manual": [],
+        "skipped_pinned_or_ignored": [],
+    }
+
     items: list[dict[str, Any]] = cat_state["items"]
     if not items:
-        return
+        return summary
 
     platform_label = "Modrinth" if platform == "modrinth" else "CurseForge"
     other_platform = "curseforge" if platform == "modrinth" else "modrinth"
@@ -6010,6 +6082,9 @@ def update_items_from_platform(
     print(c(rule(heavy=True), accent, Color.BOLD))
 
     if pinned_or_ignored:
+        summary["skipped_pinned_or_ignored"] = [
+            {"name": m["name"], "reason": why} for m, why in pinned_or_ignored
+        ]
         print(c(f"\n  Skipped {len(pinned_or_ignored)} pinned/ignored item(s):", Color.MAGENTA))
         for m, why in pinned_or_ignored:
             print(f"    {g('◆', '*')} {m['name']}  {c('(' + why + ')', Color.GRAY)}")
@@ -6080,37 +6155,45 @@ def update_items_from_platform(
         downloadable_queue = collision_free_queue
 
     if downloadable_queue:
-        # Resolve required dependencies for mods being updated.
-        update_deps: list[dict[str, Any]] = []
-        update_unavail_deps: list[dict[str, Any]] = []
-        dep_blockers: dict[int, list[dict[str, Any]]] = {}
-        deps_by_item: dict[int, list[dict[str, Any]]] = {}
+        def _plan_deps_for_queue(
+            queue: list[tuple[dict[str, Any], str, str]],
+        ) -> tuple[
+            list[dict[str, Any]],
+            list[dict[str, Any]],
+            dict[int, list[dict[str, Any]]],
+            dict[int, list[dict[str, Any]]],
+        ]:
+            u_deps_out: list[dict[str, Any]] = []
+            u_unavail_out: list[dict[str, Any]] = []
+            blockers_out: dict[int, list[dict[str, Any]]] = {}
+            by_item_out: dict[int, list[dict[str, Any]]] = {}
 
-        if cfg.check_dependencies:
-            print(c("\n  Checking required dependencies for updates...", Color.CYAN))
+            if not cfg.check_dependencies:
+                return u_deps_out, u_unavail_out, blockers_out, by_item_out
+
             planned_versions: dict[str | int, dict[str, Any]] = {}
-            for item, _, _ in downloadable_queue:
-                info = item[platform]
-                pid = info["project_id" if platform == "modrinth" else "mod_id"]
-                planned_versions[pid] = {
-                    "version_id": info.get("version_id"),
-                    "file_id": info.get("file_id"),
-                    "name": item["name"],
-                    "version_label": info["latest_version"],
-                    "url": info["url"],
-                    "raw_deps": list(info.get("raw_deps") or []),
+            for q_item, _, _ in queue:
+                q_info = q_item[platform]
+                q_pid = q_info["project_id" if platform == "modrinth" else "mod_id"]
+                planned_versions[q_pid] = {
+                    "version_id": q_info.get("version_id"),
+                    "file_id": q_info.get("file_id"),
+                    "name": q_item["name"],
+                    "version_label": q_info["latest_version"],
+                    "url": q_info["url"],
+                    "raw_deps": list(q_info.get("raw_deps") or []),
                 }
             chosen_dep_by_key: dict[tuple[str, str | int], dict[str, Any]] = {}
             seen_unavail_keys: set[tuple[str, str]] = set()
 
-            for item, _, _ in downloadable_queue:
-                info = item[platform]
+            for q_item, _, _ in queue:
+                q_info = q_item[platform]
                 root_spec = {
                     "platform": platform,
-                    "project_id": info["project_id" if platform == "modrinth" else "mod_id"],
-                    "version_id": info.get("version_id"),
-                    "page_url": info["url"],
-                    "raw_deps": info.get("raw_deps") or [],
+                    "project_id": q_info["project_id" if platform == "modrinth" else "mod_id"],
+                    "version_id": q_info.get("version_id"),
+                    "page_url": q_info["url"],
+                    "raw_deps": q_info.get("raw_deps") or [],
                 }
                 if not root_spec["raw_deps"]:
                     continue
@@ -6119,6 +6202,7 @@ def update_items_from_platform(
                     items,
                     cfg,
                     planned_versions=planned_versions,
+                    cfg_data=cfg_data,
                 )
                 item_conflicts: list[dict[str, Any]] = []
                 item_deps: list[dict[str, Any]] = []
@@ -6127,7 +6211,7 @@ def update_items_from_platform(
                     existing_dep = chosen_dep_by_key.get(dk)
                     if existing_dep is None:
                         chosen_dep_by_key[dk] = d
-                        update_deps.append(d)
+                        u_deps_out.append(d)
                         item_deps.append(d)
                     else:
                         ex_vid = existing_dep.get("version_id")
@@ -6136,21 +6220,46 @@ def update_items_from_platform(
                             item_conflicts.append(
                                 {
                                     "name": d["name"],
-                                    "reason": f"Conflicting pinned dependency versions across updates ({ex_vid} vs {new_vid})",
+                                    "reason": f"Conflicting dependency versions across updates ({ex_vid} vs {new_vid})",
                                     "url": d.get("page_url", ""),
                                 }
                             )
                         else:
                             item_deps.append(existing_dep)
-                deps_by_item[id(item)] = item_deps
+                by_item_out[id(q_item)] = item_deps
                 all_u_deps = list(u_deps) + item_conflicts
                 if all_u_deps:
-                    dep_blockers[id(item)] = all_u_deps
+                    blockers_out[id(q_item)] = all_u_deps
                     for u in all_u_deps:
                         uk = (u["name"], u["reason"])
                         if uk not in seen_unavail_keys:
                             seen_unavail_keys.add(uk)
-                            update_unavail_deps.append(u)
+                            u_unavail_out.append(u)
+            return u_deps_out, u_unavail_out, blockers_out, by_item_out
+
+        # Resolve required dependencies for all planned updates.
+        if cfg.check_dependencies:
+            print(c("\n  Checking required dependencies for updates...", Color.CYAN))
+        update_deps, update_unavail_deps, dep_blockers, deps_by_item = _plan_deps_for_queue(
+            downloadable_queue
+        )
+
+        # Record preview details in structured summary.
+        summary["planned"] = [
+            {
+                "name": it["name"],
+                "from_version": it["installed_version"],
+                "to_version": it[platform]["latest_version"],
+                "filename": dl_fn,
+                "blocked": id(it) in dep_blockers,
+            }
+            for it, _, dl_fn in downloadable_queue
+        ]
+        summary["planned_deps"] = [
+            {"name": d["name"], "version": d["version_label"], "filename": d["filename"]}
+            for d in update_deps
+        ]
+        summary["unavailable_deps"] = list(update_unavail_deps)
 
         # Always preview & confirm the batch before modifying any file.
         print(f"\n  {c(f'Planned Updates ({len(downloadable_queue)}):', Color.BOLD)}")
@@ -6181,8 +6290,9 @@ def update_items_from_platform(
                     print(f"        {c(u['url'], Color.BLUE)}")
 
         if dry_run:
+            summary["status"] = "dry_run"
             print(c("\n  [DRY RUN] Preview only — no files were downloaded or modified.\n", Color.CYAN, Color.BOLD))
-            return
+            return summary
 
         selected_subset: list[int] | None = None
         if auto_confirm:
@@ -6206,32 +6316,76 @@ def update_items_from_platform(
                 confirm = input(c(prompt, Color.BOLD)).strip().lower()
             except (KeyboardInterrupt, EOFError):
                 print()
-                return
+                summary["status"] = "cancelled"
+                return summary
 
         if confirm in ("d", "dry", "dry-run"):
+            summary["status"] = "dry_run"
             print(c("\n  [DRY RUN] No files were changed.\n", Color.CYAN, Color.BOLD))
-            return
+            return summary
 
         if confirm not in ("y", "yes", "o", "only", "f", "force"):
             selected_subset = parse_update_selection(confirm, len(downloadable_queue))
             if not selected_subset:
+                summary["status"] = "cancelled"
                 print(c("  Cancelled. No files were changed.\n", Color.GRAY))
-                return
+                return summary
             chosen_indices = set(selected_subset)
             downloadable_queue = [
                 t for idx_u, t in enumerate(downloadable_queue, start=1) if idx_u in chosen_indices
             ]
-            # Keep only dependencies required by the selected updates.
-            kept_dep_keys_sel: set[tuple[str, str | int]] = set()
-            filtered_deps_sel: list[dict[str, Any]] = []
-            for it, _, _ in downloadable_queue:
-                for d in deps_by_item.get(id(it), []):
-                    dk = (d["platform"], d["project_id"])
-                    if dk not in kept_dep_keys_sel:
-                        kept_dep_keys_sel.add(dk)
-                        filtered_deps_sel.append(d)
-            update_deps = filtered_deps_sel
-            confirm = "y"
+            # Re-resolve dependencies strictly against the SELECTED subset so deselected
+            # projects are never falsely assumed to be updating alongside selected mods!
+            prev_dep_keys = {(d["platform"], d["project_id"]) for d in update_deps}
+            if cfg.check_dependencies:
+                print(c("\n  Re-checking dependencies for selected subset...", Color.CYAN))
+            update_deps, update_unavail_deps, dep_blockers, deps_by_item = _plan_deps_for_queue(
+                downloadable_queue
+            )
+            summary["planned"] = [
+                {
+                    "name": it["name"],
+                    "from_version": it["installed_version"],
+                    "to_version": it[platform]["latest_version"],
+                    "filename": dl_fn,
+                    "blocked": id(it) in dep_blockers,
+                }
+                for it, _, dl_fn in downloadable_queue
+            ]
+            summary["planned_deps"] = [
+                {"name": d["name"], "version": d["version_label"], "filename": d["filename"]}
+                for d in update_deps
+            ]
+            summary["unavailable_deps"] = list(update_unavail_deps)
+            new_dep_keys = {(d["platform"], d["project_id"]) for d in update_deps} - prev_dep_keys
+            if new_dep_keys or update_unavail_deps:
+                if new_dep_keys:
+                    print(c("  Additional dependencies now needed for your selection:", Color.YELLOW, Color.BOLD))
+                    for d in update_deps:
+                        if (d["platform"], d["project_id"]) in new_dep_keys:
+                            print(f"    + {d['name']} {d['version_label']}")
+                if update_unavail_deps:
+                    print(c("  Unavailable dependencies for your selection:", Color.RED, Color.BOLD))
+                    for u in update_unavail_deps:
+                        print(f"    ! {u['name']}: {u['reason']}")
+                try:
+                    reconfirm = input(
+                        c(
+                            "  Continue with selected subset? (y = safe only / f = force / n = cancel): ",
+                            Color.BOLD,
+                        )
+                    ).strip().lower()
+                except (KeyboardInterrupt, EOFError):
+                    print()
+                    summary["status"] = "cancelled"
+                    return summary
+                if reconfirm not in ("y", "yes", "f", "force"):
+                    summary["status"] = "cancelled"
+                    print(c("  Cancelled. No files were changed.\n", Color.GRAY))
+                    return summary
+                confirm = reconfirm
+            else:
+                confirm = "y"
 
         install_deps_too = bool(update_deps) and confirm in ("y", "yes", "f", "force")
         if update_unavail_deps and confirm in ("y", "yes"):
@@ -6273,8 +6427,12 @@ def update_items_from_platform(
                 t for t in downloadable_queue if id(t[0]) not in removed_ids
             ]
             if not downloadable_queue:
+                summary["status"] = "failed"
+                summary["failed"] = [
+                    {"name": it["name"], "reason": r, "url": u} for it, r, u in failed_or_manual
+                ]
                 print(c("\n  No updates remaining after skipping blocked items.\n", Color.YELLOW))
-                return
+                return summary
 
             # Keep only dependencies actually needed by the remaining updates.
             kept_dep_keys: set[tuple[str, str | int]] = set()
@@ -6319,7 +6477,9 @@ def update_items_from_platform(
                             Color.BOLD,
                         )
                     )
-                    return
+                    summary["status"] = "failed"
+                    summary["failed"].append({"name": dep_copy["name"], "reason": "filename collision", "url": dep_copy.get("page_url", "")})
+                    return summary
                 if dest_key in update_old_paths and (
                     replaces_path is None
                     or os.path.normcase(str(replaces_path.resolve())) != dest_key
@@ -6332,7 +6492,9 @@ def update_items_from_platform(
                             Color.BOLD,
                         )
                     )
-                    return
+                    summary["status"] = "failed"
+                    summary["failed"].append({"name": dep_copy["name"], "reason": "conflicts with planned update path", "url": dep_copy.get("page_url", "")})
+                    return summary
                 if dest_path.exists() and (
                     replaces_path is None or not same_path(dest_path, replaces_path)
                 ):
@@ -6344,7 +6506,9 @@ def update_items_from_platform(
                             Color.BOLD,
                         )
                     )
-                    return
+                    summary["status"] = "failed"
+                    summary["failed"].append({"name": dep_copy["name"], "reason": "conflicts with existing file", "url": dep_copy.get("page_url", "")})
+                    return summary
                 tx_dest_owners[dest_key] = dep_copy["name"]
                 tx_entries.append(
                     {
@@ -6377,7 +6541,9 @@ def update_items_from_platform(
                         Color.BOLD,
                     )
                 )
-                return
+                summary["status"] = "failed"
+                summary["failed"].append({"name": item["name"], "reason": "filename collision", "url": info["url"]})
+                return summary
             tx_dest_owners[dest_key] = item["name"]
             tx_entries.append(
                 {
@@ -6402,7 +6568,9 @@ def update_items_from_platform(
             backup_dir = create_unique_backup_dir(cfg.backup_root, f"{cfg.key}_{platform}")
         except OSError as err:
             print(c(f"\n  [!] Could not prepare update/backup directories: {err}\n", Color.RED))
-            return
+            summary["status"] = "failed"
+            summary["failed"].append({"name": cfg.label, "reason": str(err), "url": ""})
+            return summary
 
         print(c(f"\n  Old files will be backed up to: {backup_dir}\n", Color.GRAY))
 
@@ -6483,7 +6651,9 @@ def update_items_from_platform(
 
         if aborted:
             cleanup_empty_dir(backup_dir)
-            return
+            summary["status"] = "failed"
+            summary["failed"].append({"name": cfg.label, "reason": "Update interrupted or errored", "url": ""})
+            return summary
 
         if download_failures:
             for entry, reason in download_failures:
@@ -6502,7 +6672,11 @@ def update_items_from_platform(
                 )
             )
             cleanup_empty_dir(backup_dir)
-            return
+            summary["status"] = "failed"
+            summary["failed"] = [
+                {"name": it["name"], "reason": r, "url": u} for it, r, u in failed_or_manual
+            ]
+            return summary
 
         # Step 3: Commit ALL dependencies + updates atomically with shared rollback.
         swaps: list[_SwapRecord] = []
@@ -6556,7 +6730,11 @@ def update_items_from_platform(
             print(c("      All original files restored.\n", Color.YELLOW))
             if commit_fatal_exc is not None:
                 raise commit_fatal_exc
-            return
+            summary["status"] = "failed"
+            summary["failed"] = [
+                {"name": it["name"], "reason": r, "url": u} for it, r, u in failed_or_manual
+            ]
+            return summary
 
         # Step 4: Mutate in-memory state ONLY after every swap succeeded.
         other_checked_key = "cf_checked" if platform == "modrinth" else "mr_checked"
@@ -6583,6 +6761,9 @@ def update_items_from_platform(
                     and (old_path is None or not same_path(m["path"], old_path))
                 ]
                 items.append(new_entry)
+                summary["deps_installed"].append(
+                    {"name": spec["name"], "filename": spec["filename"], "version": spec["version_label"]}
+                )
                 print(
                     f"  {chk} {c(spec['name'], Color.GREEN, Color.BOLD)}  "
                     f"{c(f'DEP INSTALLED {chk}', Color.GREEN, Color.BOLD)}  "
@@ -6617,6 +6798,7 @@ def update_items_from_platform(
                 item["item_id"] = meta["item_id"]
                 item["provides"] = meta["provides"]
                 item["mod_entries"] = meta["mod_entries"]
+                item["mod_loaders"] = meta.get("mod_loaders", [])
                 item["pack_formats"] = meta["pack_formats"]
                 item["meta_error"] = meta["meta_error"]
                 item["scan_error"] = None
@@ -6813,6 +6995,22 @@ def update_items_from_platform(
             )
 
     print()
+    summary["updated"] = [
+        {"name": it["name"], "filename": it["filename"], "version": new_v}
+        for it, new_v in updated_ok
+    ]
+    summary["failed"] = [
+        {"name": it["name"], "reason": r, "url": u} for it, r, u in failed_or_manual
+    ]
+    if updated_ok and failed_or_manual:
+        summary["status"] = "partial_failure"
+    elif updated_ok:
+        summary["status"] = "ok"
+    elif failed_or_manual:
+        summary["status"] = "failed"
+    else:
+        summary["status"] = "no_updates"
+    return summary
 
 
 # ==============================================================================
@@ -7009,6 +7207,7 @@ def choose_version_and_install(
     cfg: ContentConfig,
     cat_state: dict[str, Any] | None = None,
     replaces_item: dict[str, Any] | None = None,
+    cfg_data: dict[str, Any] | None = None,
 ) -> None:
     """Display recent versions for a project and transactionally install or downgrade the chosen one."""
     show_all = False
@@ -7083,10 +7282,31 @@ def choose_version_and_install(
         # Mark pinned so own-platform checked flag is refreshed after downgrading/pinning.
         chosen["is_pinned"] = True
 
-        _, missing_deps, unavail_deps = resolve_required_dependencies(chosen, items, cfg)
+        _, missing_deps, unavail_deps = resolve_required_dependencies(
+            chosen, items, cfg, cfg_data=cfg_data
+        )
         if isinstance(chosen.get("dep_tree"), dict) and (missing_deps or unavail_deps):
             print(c("\n  Dependency Tree:", Color.BOLD))
             print_dependency_tree(chosen["dep_tree"], indent="    ")
+
+        if unavail_deps:
+            print(
+                c(
+                    f"\n  [!] {len(unavail_deps)} required dependency(s) could not be resolved or are blocked by pin/ignore.",
+                    Color.RED,
+                    Color.BOLD,
+                )
+            )
+            try:
+                force = input(
+                    c("  Force install anyway? (y = force / n = cancel): ", Color.BOLD)
+                ).strip().lower()
+            except (KeyboardInterrupt, EOFError):
+                print()
+                return
+            if force not in ("y", "yes"):
+                print(c("  Cancelled.\n", Color.GRAY))
+                continue
 
         batch = [chosen] + missing_deps
         if install_files_batch(batch, items, cfg, require_all=True, cat_state=cat_state):
@@ -7134,6 +7354,7 @@ def update_options_txt_resourcepacks(minecraft_dir: Path, pack_name: str, enable
 
     if not updated:
         return False
+    tmp_path: Path | None = None
     try:
         fd, tmp_raw = tempfile.mkstemp(prefix=".mcm_opts_", suffix=".tmp", dir=str(minecraft_dir))
         tmp_path = Path(tmp_raw)
@@ -7142,6 +7363,8 @@ def update_options_txt_resourcepacks(minecraft_dir: Path, pack_name: str, enable
         os.replace(str(tmp_path), str(opts_path))
         return True
     except OSError:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
         return False
 
 
@@ -7217,12 +7440,16 @@ def toggle_installed_items_menu(cfg: ContentConfig, cat_state: dict[str, Any], s
             print(c("  Invalid selection.\n", Color.YELLOW))
             continue
         print()
+        any_toggled = False
         for num in indices:
             ok, msg = toggle_item_enabled(items[num - 1], cfg, settings.minecraft_dir)
+            if ok:
+                any_toggled = True
             print(f"  {c(g('✓', '+') if ok else g('✗', 'x'), Color.GREEN if ok else Color.RED)} {msg}")
-        cat_state["checked"] = False
-        cat_state["mr_checked"] = False
-        cat_state["cf_checked"] = False
+        if any_toggled:
+            cat_state["checked"] = False
+            cat_state["mr_checked"] = False
+            cat_state["cf_checked"] = False
         print()
 
 
@@ -7301,13 +7528,13 @@ def pin_or_ignore_menu(cfg: ContentConfig, cat_state: dict[str, Any], settings: 
                 changed = True
             print(c(f"  Pinned {item['name']} at {item['installed_version']}.\n", Color.MAGENTA))
         elif act == "i":
-            key = str(item["filename"]).lower()
-            existing_lower = [x for x in ignored if x.lower() == key]
-            if existing_lower:
-                cfg_data["ignored_items"] = [x for x in ignored if x.lower() != key]
+            match_keys = _item_ignore_keys(item)
+            existing_matches = [x for x in ignored if str(x).lower() in match_keys]
+            if existing_matches:
+                cfg_data["ignored_items"] = [x for x in ignored if str(x).lower() not in match_keys]
                 print(c(f"  Un-ignored {item['name']}.\n", Color.GREEN))
             else:
-                ignored.append(key)
+                ignored.append(str(item["filename"]).lower())
                 print(c(f"  Ignored {item['name']} during updates.\n", Color.YELLOW))
             changed = True
         elif act == "c":
@@ -7449,7 +7676,10 @@ def run_doctor(
                         }
                     )
 
-            # Check cached Modrinth/CurseForge required dependency IDs if already checked.
+            # Check cached Modrinth/CurseForge required dependency IDs only when that platform check ran cleanly.
+            cat_st = states.get(cfg.key) if states else None
+            mr_ready = bool(cat_st and cat_st.get("mr_checked"))
+            cf_ready = bool(cat_st and cat_st.get("cf_checked"))
             installed_mr_pids = {
                 (it.get("modrinth") or {}).get("project_id")
                 for it in items
@@ -7463,7 +7693,12 @@ def run_doctor(
             for it in items:
                 if it.get("disabled"):
                     continue
-                for plat, known_set in (("modrinth", installed_mr_pids), ("curseforge", installed_cf_pids)):
+                for plat, ready, known_set in (
+                    ("modrinth", mr_ready, installed_mr_pids),
+                    ("curseforge", cf_ready, installed_cf_pids),
+                ):
+                    if not ready:
+                        continue
                     pinfo = it.get(plat)
                     if not isinstance(pinfo, dict):
                         continue
@@ -7642,9 +7877,9 @@ def export_mrpack(
     output_path = output_path.expanduser()
     if output_path.suffix.lower() != ".mrpack":
         output_path = output_path.with_suffix(".mrpack")
-    output_path.parent.mkdir(parents=True, exist_ok=True)
 
     try:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
         with zipfile.ZipFile(output_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             zf.writestr("modrinth.index.json", json.dumps(index_data, indent=2))
             if include_local_overrides:
@@ -7662,14 +7897,43 @@ def export_mrpack(
     return True, f"Exported {len(index_files)} indexed mod(s) to {output_path}", summary
 
 
+def _check_mrpack_compatibility(
+    index: dict[str, Any], settings: AppSettings
+) -> list[str]:
+    """Compare `.mrpack` `dependencies` (MC version + loader) against the active instance."""
+    deps = index.get("dependencies")
+    if not isinstance(deps, dict):
+        return []
+    mismatches: list[str] = []
+    req_mc = deps.get("minecraft")
+    if req_mc and str(req_mc).strip().lower() != settings.mc_version.lower():
+        mismatches.append(f"Minecraft version mismatch: pack requires {req_mc}, instance is {settings.mc_version}")
+    loader_keys = {
+        "fabric-loader": "fabric",
+        "quilt-loader": "quilt",
+        "forge": "forge",
+        "neoforge": "neoforge",
+    }
+    pack_loaders = [ldr for k, ldr in loader_keys.items() if k in deps]
+    if pack_loaders and settings.modrinth_loader:
+        if settings.modrinth_loader.lower() not in pack_loaders:
+            mismatches.append(
+                f"Loader mismatch: pack requires {'/'.join(pack_loaders)}, instance is {settings.modrinth_loader}"
+            )
+    return mismatches
+
+
 def import_mrpack(
     mrpack_path: Path,
     settings: AppSettings,
     dry_run: bool = False,
+    allow_mismatch: bool = False,
 ) -> tuple[bool, str]:
     """
     Safely and transactionally import a Modrinth `.mrpack` v1 archive:
+      - Checks Minecraft version and loader compatibility against `settings`
       - Rejects path traversal entries in both `files` and `overrides/`
+      - Deduplicates override vs. indexed download destinations (override wins)
       - Downloads & hash-verifies every indexed file into unique `.part` files first
       - Commits files + overrides atomically with full rollback on error
       - Writes `mcm_manifest.json` so the entire import can be undone from Backups & Restore
@@ -7689,6 +7953,22 @@ def import_mrpack(
             if not isinstance(raw_files, list):
                 return False, "Invalid .mrpack: 'files' must be a list"
 
+            mismatches = _check_mrpack_compatibility(index, settings)
+            if mismatches and not allow_mismatch and not dry_run:
+                return False, "Incompatible .mrpack: " + "; ".join(mismatches)
+
+            override_members: list[tuple[str, Path]] = []
+            override_dest_keys: set[str] = set()
+            for name in zf.namelist():
+                if name.startswith("overrides/") and not name.endswith("/"):
+                    rel_raw = name[len("overrides/") :]
+                    rel = _safe_mrpack_relpath(rel_raw)
+                    if rel is None:
+                        return False, f"Unsafe override path in .mrpack: {name}"
+                    dest = settings.minecraft_dir / rel
+                    override_members.append((name, dest))
+                    override_dest_keys.add(os.path.normcase(str(dest.resolve())))
+
             planned_downloads: list[dict[str, Any]] = []
             for f_ent in raw_files:
                 if not isinstance(f_ent, dict):
@@ -7697,33 +7977,29 @@ def import_mrpack(
                 urls = f_ent.get("downloads") or []
                 if rel is None or not urls:
                     return False, f"Invalid or unsafe file entry in .mrpack: {f_ent.get('path')}"
+                dest = settings.minecraft_dir / rel
+                # Override wins over indexed download when both target the exact same path.
+                if os.path.normcase(str(dest.resolve())) in override_dest_keys:
+                    continue
                 hashes = f_ent.get("hashes") or {}
                 hv = hashes.get("sha512") or hashes.get("sha1")
                 ha = "sha512" if hashes.get("sha512") else ("sha1" if hashes.get("sha1") else None)
                 planned_downloads.append(
                     {
                         "rel": rel,
-                        "dest": settings.minecraft_dir / rel,
+                        "dest": dest,
                         "url": str(urls[0]),
                         "hash_value": hv,
                         "hash_algo": ha,
                     }
                 )
 
-            override_members: list[tuple[str, Path]] = []
-            for name in zf.namelist():
-                if name.startswith("overrides/") and not name.endswith("/"):
-                    rel_raw = name[len("overrides/") :]
-                    rel = _safe_mrpack_relpath(rel_raw)
-                    if rel is None:
-                        return False, f"Unsafe override path in .mrpack: {name}"
-                    override_members.append((name, settings.minecraft_dir / rel))
-
             if dry_run:
+                warn_suffix = f" [MISMATCH: {'; '.join(mismatches)}]" if mismatches else ""
                 return (
                     True,
                     f"[DRY RUN] {index.get('name', mrpack_path.stem)}: "
-                    f"{len(planned_downloads)} download(s), {len(override_members)} override(s)",
+                    f"{len(planned_downloads)} download(s), {len(override_members)} override(s){warn_suffix}",
                 )
 
             # Download everything to temp files before touching target paths.
@@ -7755,6 +8031,7 @@ def import_mrpack(
                     return None, dest, str(err)
 
             dl_errors: list[str] = []
+            dl_succeeded = False
             try:
                 if planned_downloads:
                     with ThreadPoolExecutor(max_workers=min(DOWNLOAD_WORKERS, len(planned_downloads))) as pool:
@@ -7764,8 +8041,6 @@ def import_mrpack(
                             else:
                                 staged.append((tp, dest))
                 if dl_errors:
-                    for tp in active_temps:
-                        tp.unlink(missing_ok=True)
                     return False, f"Import aborted ({len(dl_errors)} failed): {dl_errors[0]}"
 
                 for member_name, dest in override_members:
@@ -7774,8 +8049,15 @@ def import_mrpack(
                     active_temps.append(tp)
                     tp.write_bytes(zf.read(member_name))
                     staged.append((tp, dest))
+                dl_succeeded = True
             finally:
                 progress.finish()
+                if not dl_succeeded:
+                    for tp in active_temps:
+                        try:
+                            tp.unlink(missing_ok=True)
+                        except OSError:
+                            pass
     except (zipfile.BadZipFile, OSError, json.JSONDecodeError, UnicodeDecodeError) as err:
         return False, f"Could not read .mrpack: {err}"
 
@@ -7878,15 +8160,21 @@ def modpack_menu(settings: AppSettings, states: dict[str, dict[str, Any]]) -> No
         if not ok_dry:
             print()
             return
+        has_mismatch = "[MISMATCH:" in dry_msg
         try:
-            go = input(c("  Proceed with import? (y/n): ", Color.BOLD)).strip().lower()
+            prompt_txt = (
+                "  Force import despite mismatch? (y/n): "
+                if has_mismatch
+                else "  Proceed with import? (y/n): "
+            )
+            go = input(c(prompt_txt, Color.BOLD)).strip().lower()
         except (KeyboardInterrupt, EOFError):
             print()
             return
         if go not in ("y", "yes"):
             print(c("  Cancelled.\n", Color.GRAY))
             return
-        ok, msg = import_mrpack(Path(raw_in), settings, dry_run=False)
+        ok, msg = import_mrpack(Path(raw_in), settings, dry_run=False, allow_mismatch=has_mismatch)
         print(c(f"\n  {msg}\n", Color.GREEN if ok else Color.RED))
         if ok:
             for st in states.values():
@@ -8095,6 +8383,7 @@ def build_cli_parser() -> argparse.ArgumentParser:
     _add_common(p_imp)
     p_imp.add_argument("input", help="Input .mrpack path")
     p_imp.add_argument("--dry-run", dest="dry_run", action="store_true", help="Preview without modifying files")
+    p_imp.add_argument("--force", dest="force", action="store_true", help="Allow MC version/loader mismatch")
 
     p_inst = sub.add_parser("instances", help="List detected Minecraft instances")
     p_inst.add_argument("--json", dest="as_json", action="store_true", help="Output JSON")
@@ -8168,7 +8457,12 @@ def run_cli_command(args: argparse.Namespace) -> int:
         return 0 if ok else 1
 
     if cmd == "import":
-        ok, msg = import_mrpack(Path(args.input), settings, dry_run=args.dry_run)
+        ok, msg = import_mrpack(
+            Path(args.input),
+            settings,
+            dry_run=args.dry_run,
+            allow_mismatch=bool(getattr(args, "force", False)),
+        )
         print(msg)
         return 0 if ok else 1
 
@@ -8176,23 +8470,26 @@ def run_cli_command(args: argparse.Namespace) -> int:
     cat_state = _new_category_state()
 
     if cmd == "search":
-        results, _, _ = run_catalog_search(args.query, cat_cfg, page=0)
         if args.as_json:
+            with contextlib.redirect_stdout(io.StringIO()):
+                results, _, _ = run_catalog_search(args.query, cat_cfg, page=0)
             print(json.dumps(results, indent=2))
         else:
+            results, _, _ = run_catalog_search(args.query, cat_cfg, page=0)
             for idx, r in enumerate(results, start=1):
                 print(f"[{idx}] [{r['platform']}] {r['name']} by {r['author']} ({r['url']})")
         return 0
 
     if cmd == "scan":
         if args.as_json:
-            items = scan_local_items(cat_cfg, compute_hashes=True, compute_cf_fingerprint=bool(CURSEFORGE_API_KEY))
-            mr_ok, mr_w, mr_res = check_modrinth(items, cat_cfg)
-            cf_ok, cf_w, cf_res = (
-                check_curseforge(items, cat_cfg, CURSEFORGE_API_KEY)
-                if CURSEFORGE_API_KEY
-                else (True, [], {})
-            )
+            with contextlib.redirect_stdout(io.StringIO()):
+                items = scan_local_items(cat_cfg, compute_hashes=True, compute_cf_fingerprint=bool(CURSEFORGE_API_KEY))
+                mr_ok, mr_w, mr_res = check_modrinth(items, cat_cfg)
+                cf_ok, cf_w, cf_res = (
+                    check_curseforge(items, cat_cfg, CURSEFORGE_API_KEY)
+                    if CURSEFORGE_API_KEY
+                    else (True, [], {})
+                )
             payload = []
             for it in items:
                 it["modrinth"] = mr_res.get(id(it))
@@ -8214,15 +8511,27 @@ def run_cli_command(args: argparse.Namespace) -> int:
         return 0
 
     if cmd == "update":
-        update_items_from_platform(
-            cat_cfg,
-            cat_state,
-            args.platform,
-            dry_run=args.dry_run,
-            auto_confirm=bool(args.update_all and not args.dry_run),
-            cfg_data=settings.config_data,
-        )
-        return 0
+        if args.as_json:
+            with contextlib.redirect_stdout(io.StringIO()):
+                upd_summary = update_items_from_platform(
+                    cat_cfg,
+                    cat_state,
+                    args.platform,
+                    dry_run=args.dry_run,
+                    auto_confirm=bool(args.update_all and not args.dry_run),
+                    cfg_data=settings.config_data,
+                )
+            print(json.dumps(upd_summary, indent=2))
+        else:
+            upd_summary = update_items_from_platform(
+                cat_cfg,
+                cat_state,
+                args.platform,
+                dry_run=args.dry_run,
+                auto_confirm=bool(args.update_all and not args.dry_run),
+                cfg_data=settings.config_data,
+            )
+        return 1 if upd_summary["status"] in ("failed", "partial_failure") else 0
 
     return 1
 
@@ -8467,7 +8776,7 @@ def run_category_menu(cfg: ContentConfig, cat_state: dict[str, Any], settings: A
         elif choice == "4":
             search_installed_items(cfg, cat_state, settings=settings)
         elif choice == "5":
-            search_and_install_category(cfg, cat_state)
+            search_and_install_category(cfg, cat_state, cfg_data=settings.config_data)
         elif choice == "6":
             delete_installed_items(cfg, cat_state)
         elif choice == "t":
