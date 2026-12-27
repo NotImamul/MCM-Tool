@@ -37,3 +37,6 @@ desktop.ini
 # npm artifacts
 node_modules/
 *.tgz
+
+# Private owner maintainer guide
+OWNER_README.md
