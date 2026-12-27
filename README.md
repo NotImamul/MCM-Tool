@@ -46,6 +46,8 @@ A **zero-dependency Python 3.10+ command-line manager** for updating, searching,
 
 ## Quick Start
 
+### Option A: Clone & Run (Direct Python)
+
 1. **Clone or download** this repository:
    ```bash
    git clone https://github.com/NotImamul/MCM-Tool.git
@@ -58,7 +60,32 @@ A **zero-dependency Python 3.10+ command-line manager** for updating, searching,
    ```
    *(On some macOS/Linux setups, use `python3 mcm.py`.)*
 
-3. **Follow the first-time setup prompt** (unless pre-configured inside `mcm.py`):
+### Option B: Install or Run via npm / npx *(requires Node.js 18+ & Python 3.10+)*
+
+Install globally from GitHub (or from npm once published as `mc-content-manager`):
+
+```bash
+# Directly from GitHub
+npm install -g github:NotImamul/MCM-Tool
+
+# Or from npm (once published)
+npm install -g mc-content-manager
+
+# Then run from anywhere
+mcm
+```
+
+Or run without installing globally:
+
+```bash
+npx mc-content-manager
+```
+
+*(Note: the npm wrapper launches `mcm.py` with your installed Python 3.10+ — no JavaScript dependencies are downloaded.)*
+
+### First-Time Setup
+
+Follow the first-time setup prompt (unless pre-configured inside `mcm.py`):
    - Enter your target Minecraft version (e.g., `1.21.4`, `1.20.1`).
    - Select your mod loader (`Fabric`, `NeoForge`, `Forge`, or `Quilt`).
    - If your `.minecraft` folder isn't found in a standard location, paste its path when prompted.

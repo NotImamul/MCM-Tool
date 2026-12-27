@@ -1,0 +1,40 @@
+{
+  "name": "mc-content-manager",
+  "version": "1.0.0",
+  "description": "Zero-dependency CLI manager for Minecraft mods, resource packs, data packs, and shaders from Modrinth & CurseForge.",
+  "license": "MIT",
+  "author": "NotImamul",
+  "type": "commonjs",
+  "bin": {
+    "mcm": "bin/mcm.js",
+    "mc-content-manager": "bin/mcm.js"
+  },
+  "files": [
+    "mcm.py",
+    "bin/mcm.js",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "minecraft",
+    "modrinth",
+    "curseforge",
+    "mods",
+    "resourcepacks",
+    "datapacks",
+    "shaders",
+    "mrpack",
+    "cli"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/NotImamul/MCM-Tool.git"
+  },
+  "homepage": "https://github.com/NotImamul/MCM-Tool#readme",
+  "bugs": {
+    "url": "https://github.com/NotImamul/MCM-Tool/issues"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

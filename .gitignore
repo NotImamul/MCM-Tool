@@ -33,3 +33,7 @@ MCM_BACKUPS/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# npm artifacts
+node_modules/
+*.tgz

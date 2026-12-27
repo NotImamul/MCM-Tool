@@ -1,2 +1,5 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# Keep LF line endings for executable Node CLI shim (required on macOS/Linux)
+bin/*.js text eol=lf
