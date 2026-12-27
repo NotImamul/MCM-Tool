@@ -4,6 +4,7 @@
 ![Zero Dependencies](https://img.shields.io/badge/Dependencies-Standard%20Library%20Only-success)
 ![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)
 ![Sources](https://img.shields.io/badge/Sources-Modrinth%20%2B%20CurseForge-1BD96A)
+![npm](https://img.shields.io/npm/v/mc-content-manager?color=CB3837&logo=npm&logoColor=white)
 ![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
 
 > **Note:** Let me clear it up, This tool is made with the help of AI. Specifically Gemini 4 Neon xhigh. 
@@ -41,6 +42,7 @@ A **zero-dependency Python 3.10+ command-line manager** for updating, searching,
 - **Python 3.10 or newer**
 - Internet connection (for Modrinth and CurseForge API requests and downloads)
 - *(Optional)* A free **CurseForge API key** from [console.curseforge.com](https://console.curseforge.com/) — Modrinth works out of the box without any key
+- *(Optional)* **Node.js 18+** if you want to install/run via `npm` or `npx`
 
 ---
 
@@ -62,13 +64,9 @@ A **zero-dependency Python 3.10+ command-line manager** for updating, searching,
 
 ### Option B: Install or Run via npm / npx *(requires Node.js 18+ & Python 3.10+)*
 
-Install globally from GitHub (or from npm once published as `mc-content-manager`):
+Install globally from [npm](https://www.npmjs.com/package/mc-content-manager):
 
 ```bash
-# Directly from GitHub
-npm install -g github:NotImamul/MCM-Tool
-
-# Or from npm (once published)
 npm install -g mc-content-manager
 
 # Then run from anywhere
