@@ -2166,5 +2166,174 @@ class TestFourthAuditRegressions(unittest.TestCase):
             self.assertEqual(rep["warnings"], 0)
 
 
+class TestInstanceManagementAndAuditFixes(unittest.TestCase):
+    def test_slugify_and_protected_paths(self) -> None:
+        self.assertEqual(mcm._slugify_instance_name("My Fabric 1.21.4!"), "my-fabric-1.21.4")
+        self.assertEqual(mcm._slugify_instance_name("CON"), "instance")
+        self.assertEqual(mcm._slugify_instance_name("../../../"), "instance")
+        self.assertTrue(mcm.is_protected_instance_path(Path.home()))
+        self.assertTrue(mcm.is_protected_instance_path(Path.cwd()))
+        with tempfile.TemporaryDirectory() as td:
+            child = Path(td) / "safe-inst"
+            self.assertFalse(mcm.is_protected_instance_path(child))
+
+    def test_create_rename_clone_delete_lifecycle(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "instances"
+            reg = Path(td) / "instances.json"
+
+            # Create
+            ok, msg, entry = mcm.create_instance(
+                "Fabric Test",
+                mc_version="1.21.4",
+                loader="fabric",
+                release_channel="beta",
+                instances_root=root,
+                registry_path=reg,
+            )
+            self.assertTrue(ok, msg)
+            assert entry is not None
+            inst_dir = Path(entry["path"])
+            for sub in ("mods", "resourcepacks", "datapacks", "shaderpacks", "saves"):
+                self.assertTrue((inst_dir / sub).is_dir())
+            cfg = mcm.load_instance_config(inst_dir)
+            self.assertEqual(cfg["mc_version"], "1.21.4")
+            self.assertEqual(cfg["modrinth_loader"], "fabric")
+            self.assertEqual(cfg["curseforge_loader_id"], 4)
+            self.assertEqual(cfg["release_channel"], "beta")
+
+            # Duplicate name rejected
+            ok_dup, _, _ = mcm.create_instance("fabric test", instances_root=root, registry_path=reg)
+            self.assertFalse(ok_dup)
+
+            # Invalid version/loader/channel rejected
+            self.assertFalse(mcm.create_instance("BadVer", mc_version="not-a-ver", instances_root=root, registry_path=reg)[0])
+            self.assertFalse(mcm.create_instance("BadLdr", loader="liteloader", instances_root=root, registry_path=reg)[0])
+            self.assertFalse(mcm.create_instance("BadCh", release_channel="nightly", instances_root=root, registry_path=reg)[0])
+
+            # Add sample mod + temp part file + world save
+            (inst_dir / "mods" / "sample.jar").write_bytes(b"jar-bytes")
+            (inst_dir / "mods" / ".mcm_tmp.part").write_bytes(b"partial")
+            (inst_dir / "saves" / "World1").mkdir(parents=True)
+            (inst_dir / "saves" / "World1" / "level.dat").write_bytes(b"world")
+
+            # Clone without saves (default) — skips temp .part files and saves
+            ok_cl, msg_cl, cl_entry = mcm.clone_instance(
+                inst_dir,
+                "Fabric Clone",
+                instances_root=root,
+                registry_path=reg,
+                include_saves=False,
+            )
+            self.assertTrue(ok_cl, msg_cl)
+            assert cl_entry is not None
+            cl_dir = Path(cl_entry["path"])
+            self.assertTrue((cl_dir / "mods" / "sample.jar").is_file())
+            self.assertFalse((cl_dir / "mods" / ".mcm_tmp.part").exists())
+            self.assertFalse((cl_dir / "saves" / "World1").exists())
+
+            # Clone into itself rejected
+            self.assertFalse(mcm.clone_instance(inst_dir, "BadNested", target_dir=inst_dir / "nested", registry_path=reg)[0])
+
+            # Rename profile + folder on disk
+            ok_rn, msg_rn, rn_entry = mcm.rename_instance(
+                cl_dir,
+                "Renamed Pack",
+                registry_path=reg,
+                rename_folder=True,
+            )
+            self.assertTrue(ok_rn, msg_rn)
+            assert rn_entry is not None
+            rn_dir = Path(rn_entry["path"])
+            self.assertTrue(rn_dir.is_dir())
+            self.assertEqual(rn_entry["name"], "Renamed Pack")
+            self.assertFalse(cl_dir.exists())
+
+            # Rename to existing name rejected
+            self.assertFalse(mcm.rename_instance(rn_dir, "Fabric Test", registry_path=reg)[0])
+
+            # Delete bookmark only keeps files on disk
+            ok_unreg, _ = mcm.delete_instance(rn_dir, registry_path=reg, delete_files=False)
+            self.assertTrue(ok_unreg)
+            self.assertTrue(rn_dir.is_dir())
+
+            # Re-add rejects duplicates once added
+            ok_add, _, _ = mcm.add_saved_instance("Renamed Again", rn_dir, registry_path=reg)
+            self.assertTrue(ok_add)
+            self.assertFalse(mcm.add_saved_instance("DupPath", rn_dir, registry_path=reg)[0])
+
+            # Permanent delete removes folder + registry entry
+            ok_del, _ = mcm.delete_instance(rn_dir, registry_path=reg, delete_files=True)
+            self.assertTrue(ok_del)
+            self.assertFalse(rn_dir.exists())
+
+            # Refuses to delete protected home directory
+            self.assertFalse(mcm.delete_instance(Path.home(), registry_path=reg, delete_files=True)[0])
+
+    def test_missing_saved_instances_detected_and_cleaned(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            reg = Path(td) / "instances.json"
+            ghost = Path(td) / "gone-folder"
+            mcm.save_saved_instances([{"name": "Ghost", "path": str(ghost), "source": "MCM"}], reg)
+            missing = mcm.list_missing_saved_instances(reg)
+            self.assertEqual(len(missing), 1)
+            self.assertEqual(missing[0]["name"], "Ghost")
+            ok, _ = mcm.delete_instance(ghost, registry_path=reg, delete_files=False)
+            self.assertTrue(ok)
+            self.assertEqual(mcm.list_missing_saved_instances(reg), [])
+
+    def test_cli_instances_flags_and_audit_fixes(self) -> None:
+        parser = mcm.build_cli_parser()
+
+        # Backward compatibility: `instances --json`, `instances list --json`, `instances --json list`
+        a1 = parser.parse_args(["instances", "--json"])
+        self.assertTrue(a1.as_json)
+        a2 = parser.parse_args(["instances", "list", "--json"])
+        self.assertTrue(a2.as_json)
+        a3 = parser.parse_args(["instances", "--json", "list"])
+        self.assertTrue(a3.as_json)
+
+        # CLI `backup prune --keep -1` rejected safely
+        with tempfile.TemporaryDirectory() as td:
+            mc_dir = Path(td) / ".minecraft"
+            mc_dir.mkdir()
+            args_bad = parser.parse_args(["backup", "prune", "--dir", str(mc_dir), "--keep", "-1"])
+            self.assertEqual(mcm.run_cli_command(args_bad), 1)
+
+            # Invalid --loader returns non-zero instead of silently ignoring
+            args_ldr = parser.parse_args(["doctor", "--dir", str(mc_dir), "--loader", "invalid_loader"])
+            self.assertEqual(mcm.run_cli_command(args_ldr), 1)
+
+            # Conflicting MODRINTH_LOADER vs CURSEFORGE_LOADER_ID rejected in noninteractive mode
+            with mock.patch.object(mcm, "MODRINTH_LOADER", "fabric"), mock.patch.object(mcm, "CURSEFORGE_LOADER_ID", 1):
+                with self.assertRaises(ValueError):
+                    mcm.resolve_startup_settings(minecraft_dir_override=mc_dir, noninteractive=True)
+
+            # Delete with --delete-files requires --yes in CLI
+            with mock.patch.object(mcm, "_default_registry_path", return_value=Path(td) / "reg.json"), \
+                 mock.patch.object(mcm, "_default_instances_root", return_value=Path(td) / "insts"):
+                c_args = parser.parse_args(["instances", "create", "CliPack", "--mc", "1.21.4", "--loader", "fabric", "--json"])
+                self.assertEqual(mcm.run_cli_command(c_args), 0)
+                d_no_yes = parser.parse_args(["instances", "delete", "CliPack", "--delete-files", "--json"])
+                self.assertEqual(mcm.run_cli_command(d_no_yes), 1)
+                d_yes = parser.parse_args(["instances", "delete", "CliPack", "--delete-files", "--yes", "--json"])
+                self.assertEqual(mcm.run_cli_command(d_yes), 0)
+
+    def test_resolve_startup_settings_uses_saved_instance_name(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mc_dir = Path(td) / "raw-dir-name"
+            mc_dir.mkdir()
+            reg = Path(td) / "instances.json"
+            mcm.save_saved_instances([{"name": "Pretty Profile Name", "path": str(mc_dir), "source": "MCM"}], reg)
+            with mock.patch.object(mcm, "_default_registry_path", return_value=reg):
+                settings = mcm.resolve_startup_settings(
+                    minecraft_dir_override=mc_dir,
+                    mc_version_override="1.21.4",
+                    loader_override="fabric",
+                    noninteractive=True,
+                )
+            self.assertEqual(settings.instance_name, "Pretty Profile Name")
+
+
 if __name__ == "__main__":
     unittest.main()

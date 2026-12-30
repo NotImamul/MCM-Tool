@@ -17,7 +17,8 @@ Features:
   - Integrity-checked downloads (hash + Content-Length + ZIP/JAR archive validation)
   - Transactional batch installs & atomic updates with automatic backup rollback
   - Collision-safe timestamped backups inside `MCM_BACKUPS`
-  - Release-channel preference (`release`, `beta`, `alpha`)
+  - Release-channel preference (`release`, `beta`, `alpha`, `latest`)
+  - Create, clone, rename, switch, bookmark, and delete Minecraft instances
   - Safe ANSI color & Unicode handling on Windows, macOS, Linux, and redirected output
 
 Quick Start:
@@ -47,7 +48,6 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-import uuid
 import zipfile
 from array import array
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -726,11 +726,11 @@ def save_instance_config(minecraft_dir: Path, cfg_data: dict[str, Any]) -> None:
         "release_channel",
         "datapacks_dir",
         "prompt_on_launch",
-        "pinned_versions",
-        "ignored_items",
     ):
         if key in cfg_data:
             safe_data[key] = cfg_data[key]
+    safe_data["pinned_versions"] = dict(cfg_data.get("pinned_versions") or {})
+    safe_data["ignored_items"] = list(cfg_data.get("ignored_items") or [])
     safe_data["curseforge_key_source"] = "env" if os.environ.get("CURSEFORGE_API_KEY") else "none"
     cfg_path = minecraft_dir / MCM_CONFIG_FILENAME
     fd, tmp_raw = tempfile.mkstemp(prefix=".mcm_cfg_", suffix=".tmp", dir=str(minecraft_dir))
@@ -794,6 +794,430 @@ def get_item_pin(item: dict[str, Any], platform: str, cfg_data: dict[str, Any] |
 
 def _default_registry_path() -> Path:
     return Path.home() / ".mcm" / "instances.json"
+
+
+def _default_instances_root() -> Path:
+    return Path.home() / ".mcm" / "instances"
+
+
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {
+        "con", "prn", "aux", "nul",
+        *(f"com{i}" for i in range(1, 10)),
+        *(f"lpt{i}" for i in range(1, 10)),
+    }
+)
+
+
+def _slugify_instance_name(name: str, fallback: str = "instance") -> str:
+    """Convert a display instance name into a safe cross-platform folder name."""
+    cleaned = re.sub(r"[^a-zA-Z0-9._-]+", "-", name.strip().lower()).strip("-._")
+    cleaned = _WINDOWS_BAD_CHARS_RE.sub("", cleaned)[:64].strip("-._")
+    if not cleaned or cleaned in (".", "..") or cleaned in _WINDOWS_RESERVED_NAMES:
+        return fallback
+    return cleaned
+
+
+def is_protected_instance_path(path: Path) -> bool:
+    """Return True for critical system/user directories that must never be deleted."""
+    try:
+        resolved = path.expanduser().resolve()
+    except OSError:
+        return True
+    # Drive root / filesystem root (e.g., '/' or 'C:\\').
+    if resolved == resolved.parent or len(resolved.parts) <= 1:
+        return True
+    protected: list[Path] = [Path.home(), Path.cwd()]
+    for env_key in ("APPDATA", "LOCALAPPDATA", "USERPROFILE", "HOME"):
+        val = os.environ.get(env_key)
+        if val:
+            protected.append(Path(val))
+    for p in protected:
+        try:
+            if same_path(resolved, p.expanduser().resolve()):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def list_missing_saved_instances(registry_path: Path | None = None) -> list[dict[str, str]]:
+    """Return saved instance entries whose folders no longer exist on disk."""
+    missing: list[dict[str, str]] = []
+    for saved in load_saved_instances(registry_path):
+        p = Path(saved["path"])
+        if not p.exists() or not p.is_dir():
+            missing.append(saved)
+    return missing
+
+
+def _find_saved_instance_name(mc_dir: Path, registry_path: Path | None = None) -> str | None:
+    """Return the registered display name for `mc_dir`, if present."""
+    for saved in load_saved_instances(registry_path):
+        if same_path(Path(saved["path"]), mc_dir):
+            return saved["name"]
+    return None
+
+
+def _ensure_instance_subdirs(mc_dir: Path) -> list[Path]:
+    """Create standard Minecraft content folders and return directories newly created."""
+    created: list[Path] = []
+    if not mc_dir.exists():
+        mc_dir.mkdir(parents=True, exist_ok=True)
+        created.append(mc_dir)
+    for sub in ("mods", "resourcepacks", "datapacks", "shaderpacks", "saves"):
+        sub_path = mc_dir / sub
+        if not sub_path.exists():
+            sub_path.mkdir(parents=True, exist_ok=True)
+            created.append(sub_path)
+    return created
+
+
+def _rollback_created_dirs(created: list[Path]) -> None:
+    """Remove directories created during a failed create/clone transaction."""
+    for d in reversed(created):
+        try:
+            if d.is_dir():
+                shutil.rmtree(d)
+        except OSError:
+            pass
+
+
+def add_saved_instance(
+    name: str,
+    mc_path: Path,
+    *,
+    source: str = "Saved",
+    registry_path: Path | None = None,
+) -> tuple[bool, str, dict[str, str] | None]:
+    """Register an existing instance directory in `~/.mcm/instances.json`, rejecting duplicates."""
+    clean_name = name.strip()
+    target = mc_path.expanduser()
+    if not clean_name:
+        return False, "Instance name cannot be empty.", None
+    if not target.is_dir():
+        return False, f"Folder not found: {target}", None
+
+    saved = load_saved_instances(registry_path)
+    for existing in saved:
+        if same_path(Path(existing["path"]), target):
+            return False, f"This path is already registered as '{existing['name']}'.", None
+        if existing["name"].lower() == clean_name.lower():
+            return False, f"An instance named '{existing['name']}' already exists.", None
+
+    entry = {"name": clean_name, "path": str(target.resolve()), "source": source}
+    saved.append(entry)
+    try:
+        save_saved_instances(saved, registry_path)
+    except OSError as err:
+        return False, f"Could not save instance registry: {err}", None
+    return True, f"Added instance '{clean_name}'.", entry
+
+
+def create_instance(
+    name: str,
+    *,
+    mc_version: str | None = None,
+    loader: str | None = None,
+    release_channel: str = "release",
+    target_dir: Path | None = None,
+    instances_root: Path | None = None,
+    registry_path: Path | None = None,
+) -> tuple[bool, str, dict[str, str] | None]:
+    """Create a new MCM-managed Minecraft instance directory, config, and registry entry."""
+    clean_name = name.strip()
+    if not clean_name:
+        return False, "Instance name cannot be empty.", None
+
+    clean_ver = (mc_version or "").strip() or None
+    if clean_ver is not None and not is_plausible_mc_version(clean_ver):
+        return False, f"Invalid Minecraft version: '{clean_ver}' (expected e.g. 1.21.4).", None
+
+    clean_loader = (loader or "").strip().lower() or None
+    cf_loader_id: int | None = None
+    if clean_loader is not None:
+        if clean_loader not in LOADER_TO_CF_ID:
+            valid = ", ".join(LOADER_TO_CF_ID)
+            return False, f"Invalid mod loader: '{clean_loader}' (expected: {valid}).", None
+        cf_loader_id = LOADER_TO_CF_ID[clean_loader]
+
+    clean_channel = (release_channel or "release").strip().lower()
+    if clean_channel not in CHANNEL_ALLOWED_TYPES:
+        valid_ch = ", ".join(CHANNEL_ALLOWED_TYPES)
+        return False, f"Invalid release channel: '{clean_channel}' (expected: {valid_ch}).", None
+
+    saved = load_saved_instances(registry_path)
+    for existing in saved:
+        if existing["name"].lower() == clean_name.lower():
+            return False, f"An instance named '{existing['name']}' already exists.", None
+
+    if target_dir is not None:
+        dest = target_dir.expanduser()
+    else:
+        root = instances_root if instances_root is not None else _default_instances_root()
+        dest = root / _slugify_instance_name(clean_name)
+
+    if dest.exists():
+        if not dest.is_dir():
+            return False, f"Target path exists and is not a folder: {dest}", None
+        try:
+            if any(dest.iterdir()):
+                return False, f"Target folder is not empty: {dest}", None
+        except OSError as err:
+            return False, f"Cannot inspect target folder '{dest}': {err}", None
+
+    for existing in saved:
+        if same_path(Path(existing["path"]), dest):
+            return False, f"Target path is already registered as '{existing['name']}'.", None
+
+    created_dirs: list[Path] = []
+    cfg_created = False
+    try:
+        created_dirs = _ensure_instance_subdirs(dest)
+        cfg_data = _default_instance_config()
+        cfg_data["mc_version"] = clean_ver
+        cfg_data["modrinth_loader"] = clean_loader
+        cfg_data["curseforge_loader_id"] = cf_loader_id
+        cfg_data["release_channel"] = clean_channel
+        save_instance_config(dest, cfg_data)
+        cfg_created = True
+
+        entry = {"name": clean_name, "path": str(dest.resolve()), "source": "MCM"}
+        saved.append(entry)
+        save_saved_instances(saved, registry_path)
+        return True, f"Created instance '{clean_name}' at {entry['path']}.", entry
+    except OSError as err:
+        if cfg_created:
+            (dest / MCM_CONFIG_FILENAME).unlink(missing_ok=True)
+        _rollback_created_dirs(created_dirs)
+        return False, f"Failed to create instance '{clean_name}': {err}", None
+
+
+def rename_instance(
+    target_path: Path,
+    new_name: str,
+    *,
+    registry_path: Path | None = None,
+    rename_folder: bool = False,
+) -> tuple[bool, str, dict[str, str] | None]:
+    """Rename an instance's profile name (and optionally its folder on disk for MCM/custom folders)."""
+    clean_new = new_name.strip()
+    if not clean_new:
+        return False, "New instance name cannot be empty.", None
+
+    saved = load_saved_instances(registry_path)
+    match_idx: int | None = None
+    for idx, existing in enumerate(saved):
+        if same_path(Path(existing["path"]), target_path):
+            match_idx = idx
+            break
+
+    # Reject duplicate display name among other saved entries.
+    for idx, existing in enumerate(saved):
+        if idx != match_idx and existing["name"].lower() == clean_new.lower():
+            return False, f"Another instance is already named '{existing['name']}'.", None
+
+    cur_dir = target_path.expanduser()
+    if match_idx is not None:
+        cur_dir = Path(saved[match_idx]["path"])
+        source = saved[match_idx]["source"]
+    else:
+        source = "Saved"
+
+    new_dir = cur_dir
+    if rename_folder:
+        if not cur_dir.is_dir():
+            return False, f"Cannot rename folder: '{cur_dir}' does not exist.", None
+        if is_protected_instance_path(cur_dir):
+            return False, f"Refusing to rename protected folder: {cur_dir}", None
+        if source not in ("MCM", "Saved"):
+            return False, f"Folder rename is only allowed for MCM/Saved instances (not {source}).", None
+        slug = _slugify_instance_name(clean_new)
+        candidate = cur_dir.parent / slug
+        if not same_path(cur_dir, candidate):
+            if candidate.exists():
+                return False, f"Cannot rename folder: '{candidate}' already exists.", None
+            try:
+                cur_dir.rename(candidate)
+                new_dir = candidate
+            except OSError as err:
+                return False, f"Folder rename failed: {err}", None
+    elif not cur_dir.is_dir() and match_idx is None:
+        return False, f"Instance not found: {cur_dir}", None
+
+    final_path_str = str(new_dir.resolve()) if new_dir.exists() else str(new_dir)
+    entry = {"name": clean_new, "path": final_path_str, "source": source}
+    if match_idx is not None:
+        saved[match_idx] = entry
+    else:
+        saved.append(entry)
+
+    try:
+        save_saved_instances(saved, registry_path)
+    except OSError as err:
+        # Roll back disk rename if registry write fails.
+        if rename_folder and not same_path(new_dir, cur_dir) and new_dir.exists():
+            try:
+                new_dir.rename(cur_dir)
+            except OSError:
+                pass
+        return False, f"Could not save instance registry: {err}", None
+
+    folder_note = f" (folder -> {new_dir.name})" if not same_path(new_dir, cur_dir) else ""
+    return True, f"Renamed instance to '{clean_new}'{folder_note}.", entry
+
+
+def clone_instance(
+    src_path: Path,
+    new_name: str,
+    *,
+    target_dir: Path | None = None,
+    instances_root: Path | None = None,
+    registry_path: Path | None = None,
+    include_saves: bool = False,
+    include_backups: bool = False,
+) -> tuple[bool, str, dict[str, str] | None]:
+    """Clone an existing Minecraft instance's content and MCM config into a new MCM instance."""
+    src = src_path.expanduser()
+    clean_name = new_name.strip()
+    if not src.is_dir():
+        return False, f"Source instance folder not found: {src}", None
+    if not clean_name:
+        return False, "New instance name cannot be empty.", None
+
+    saved = load_saved_instances(registry_path)
+    for existing in saved:
+        if existing["name"].lower() == clean_name.lower():
+            return False, f"An instance named '{existing['name']}' already exists.", None
+
+    if target_dir is not None:
+        dest = target_dir.expanduser()
+    else:
+        root = instances_root if instances_root is not None else _default_instances_root()
+        dest = root / _slugify_instance_name(clean_name)
+
+    try:
+        dest_res = dest.resolve()
+        src_res = src.resolve()
+        if same_path(src_res, dest_res):
+            return False, "Destination cannot be the same as source instance.", None
+        try:
+            dest_res.relative_to(src_res)
+            return False, "Destination cannot be inside the source instance folder.", None
+        except ValueError:
+            pass
+    except OSError as err:
+        return False, f"Invalid path: {err}", None
+
+    if dest.exists():
+        if not dest.is_dir():
+            return False, f"Target path exists and is not a folder: {dest}", None
+        try:
+            if any(dest.iterdir()):
+                return False, f"Target folder is not empty: {dest}", None
+        except OSError as err:
+            return False, f"Cannot inspect target folder '{dest}': {err}", None
+
+    created_root = False
+    try:
+        if not dest.exists():
+            dest.mkdir(parents=True, exist_ok=True)
+            created_root = True
+
+        def _ignore_temp(_dir: str, names: list[str]) -> set[str]:
+            return {n for n in names if n.startswith(".mcm_") and n.endswith(".part")}
+
+        copy_dirs = ["mods", "resourcepacks", "datapacks", "shaderpacks"]
+        if include_saves:
+            copy_dirs.append("saves")
+        if include_backups:
+            copy_dirs.append(BACKUP_FOLDER_NAME)
+
+        for sub in copy_dirs:
+            sp = src / sub
+            dp = dest / sub
+            if sp.is_dir():
+                shutil.copytree(str(sp), str(dp), ignore=_ignore_temp, dirs_exist_ok=True)
+            elif sub != BACKUP_FOLDER_NAME:
+                dp.mkdir(parents=True, exist_ok=True)
+        if not include_saves:
+            (dest / "saves").mkdir(parents=True, exist_ok=True)
+
+        for fname in ("options.txt", MCM_CONFIG_FILENAME):
+            sf = src / fname
+            if sf.is_file():
+                shutil.copy2(str(sf), str(dest / fname))
+
+        entry = {"name": clean_name, "path": str(dest.resolve()), "source": "MCM"}
+        saved.append(entry)
+        save_saved_instances(saved, registry_path)
+        return True, f"Cloned '{src.name}' -> '{clean_name}' at {entry['path']}.", entry
+    except OSError as err:
+        if created_root and dest.exists():
+            try:
+                shutil.rmtree(dest)
+            except OSError:
+                pass
+        return False, f"Failed to clone instance: {err}", None
+
+
+def delete_instance(
+    target_path: Path,
+    *,
+    registry_path: Path | None = None,
+    delete_files: bool = False,
+) -> tuple[bool, str]:
+    """
+    Unregister an instance from `~/.mcm/instances.json`, and optionally delete its
+    folder from disk (protected directories are always refused).
+    """
+    target = target_path.expanduser()
+    if delete_files:
+        if is_protected_instance_path(target):
+            return False, f"Refusing to delete protected directory: {target}"
+        if target.exists():
+            if not target.is_dir():
+                return False, f"Target is not a directory: {target}"
+            try:
+                shutil.rmtree(target)
+            except OSError as err:
+                return False, f"Failed to delete folder '{target}': {err}"
+
+    saved = load_saved_instances(registry_path)
+    new_saved = [x for x in saved if not same_path(Path(x["path"]), target)]
+    removed_reg = len(saved) - len(new_saved)
+    if removed_reg > 0:
+        try:
+            save_saved_instances(new_saved, registry_path)
+        except OSError as err:
+            return False, f"Could not update instance registry: {err}"
+
+    if delete_files:
+        return True, f"Deleted instance folder '{target}'" + (" and removed bookmark." if removed_reg else ".")
+    if removed_reg:
+        return True, f"Removed bookmark for '{target.name}' (files kept on disk)."
+    return False, f"No saved bookmark found for '{target}'."
+
+
+def resolve_instance_target(
+    token: str,
+    registry_path: Path | None = None,
+) -> dict[str, str] | None:
+    """Find an instance (detected, saved, or missing saved) by exact/case-insensitive name or path."""
+    clean = token.strip().strip('"').strip("'")
+    if not clean:
+        return None
+    all_insts = discover_minecraft_instances(registry_path) + list_missing_saved_instances(registry_path)
+    for inst in all_insts:
+        if inst["name"].lower() == clean.lower():
+            return inst
+    cand_path = Path(clean).expanduser()
+    for inst in all_insts:
+        if same_path(Path(inst["path"]), cand_path):
+            return inst
+    if cand_path.exists() and cand_path.is_dir():
+        return {"name": cand_path.name, "path": str(cand_path.resolve()), "source": "Saved"}
+    return None
 
 
 def load_saved_instances(registry_path: Path | None = None) -> list[dict[str, str]]:
@@ -1747,12 +2171,21 @@ def resolve_startup_settings(
     # 2. Mod loader (override > script config > mcm_config.json > prompt)
     raw_loader = loader_override or MODRINTH_LOADER or saved_cfg.get("modrinth_loader")
     raw_cf_id = (
-        LOADER_TO_CF_ID.get(loader_override.lower())
+        LOADER_TO_CF_ID.get(loader_override.strip().lower())
         if loader_override
         else (CURSEFORGE_LOADER_ID if CURSEFORGE_LOADER_ID is not None else saved_cfg.get("curseforge_loader_id"))
     )
     if noninteractive:
         clean_l = (raw_loader or "").strip().lower() or None
+        if clean_l is not None and clean_l not in LOADER_TO_CF_ID:
+            valid = ", ".join(LOADER_TO_CF_ID)
+            raise ValueError(f"Invalid mod loader '{clean_l}'. Expected one of: {valid}.")
+        if clean_l is not None and isinstance(raw_cf_id, int) and raw_cf_id in CF_ID_TO_LOADER:
+            if LOADER_TO_CF_ID[clean_l] != raw_cf_id:
+                raise ValueError(
+                    f"Conflicting loader config: MODRINTH_LOADER='{clean_l}' vs "
+                    f"CURSEFORGE_LOADER_ID={raw_cf_id} ({CF_ID_TO_LOADER[raw_cf_id]})."
+                )
         if clean_l and clean_l in LOADER_TO_CF_ID:
             loader, cf_loader_id, loader_prompted = clean_l, LOADER_TO_CF_ID[clean_l], False
         elif isinstance(raw_cf_id, int) and raw_cf_id in CF_ID_TO_LOADER:
@@ -1821,7 +2254,7 @@ def resolve_startup_settings(
         content_types=content_types,
         datapack_targets=datapack_targets,
         config_data=saved_cfg,
-        instance_name=minecraft_dir.name,
+        instance_name=_find_saved_instance_name(minecraft_dir) or minecraft_dir.name,
         _was_prompted=prompted,
     )
 
@@ -8270,62 +8703,285 @@ def backups_and_restore_menu(settings: AppSettings, states: dict[str, dict[str, 
 # ==============================================================================
 # FEATURE: INSTANCE / PROFILE SWITCHER
 # ==============================================================================
+def _format_instance_summary(mc_path: Path) -> str:
+    """Return a short `MC / Loader` summary peeked safely from `mcm_config.json`."""
+    if not mc_path.is_dir():
+        return "missing"
+    cfg = load_instance_config(mc_path)
+    ver = str(cfg.get("mc_version") or "").strip()
+    ldr = str(cfg.get("modrinth_loader") or "").strip().capitalize()
+    if ver and ldr:
+        return f"{ver} / {ldr}"
+    if ver:
+        return ver
+    if ldr:
+        return ldr
+    return "-"
+
+
 def switch_instance_menu(settings: AppSettings) -> AppSettings | None:
-    """Discover, bookmark, and switch between Minecraft launcher instances."""
-    instances = discover_minecraft_instances()
-    print("\n" + c(rule(heavy=True), Color.CYAN, Color.BOLD))
-    print_breadcrumb("Main", "Instances")
-    print(c("  INSTANCE / PROFILE SWITCHER", Color.CYAN, Color.BOLD))
-    print(c(rule(heavy=True), Color.CYAN, Color.BOLD))
+    """Full interactive Instance Manager: switch, create, clone, rename, bookmark, and delete."""
+    current = settings
+    changed = False
 
-    rows = []
-    for idx, inst in enumerate(instances, start=1):
-        curr = " [CURRENT]" if same_path(Path(inst["path"]), settings.minecraft_dir) else ""
-        rows.append([str(idx), inst["source"], inst["name"] + curr, inst["path"]])
-    if rows:
-        print_boxed_table(["#", "Launcher", "Instance", "Path"], rows, Color.CYAN)
-    else:
-        print(c("  No instances auto-detected yet.", Color.YELLOW))
+    while True:
+        instances = discover_minecraft_instances()
+        missing = list_missing_saved_instances()
+        combined = instances + [dict(m, _missing="1") for m in missing]
 
-    print(f"  {c('[a]', Color.GREEN, Color.BOLD)} Add custom instance path   {c('[b]', Color.GRAY, Color.BOLD)} Back\n")
-    try:
-        pick = input(c("  Select instance # (or a/b): ", Color.BOLD)).strip().lower()
-    except (KeyboardInterrupt, EOFError):
-        print()
-        return None
-    if not pick or pick in ("b", "back"):
-        print()
-        return None
-    if pick == "a":
+        print("\n" + c(rule(heavy=True), Color.CYAN, Color.BOLD))
+        print_breadcrumb("Main", "Instances")
+        print(c("  INSTANCE / PROFILE MANAGER", Color.CYAN, Color.BOLD))
+        print(c(rule(heavy=True), Color.CYAN, Color.BOLD))
+
+        rows = []
+        for idx, inst in enumerate(combined, start=1):
+            is_curr = same_path(Path(inst["path"]), current.minecraft_dir)
+            is_miss = inst.get("_missing") == "1"
+            tag = " [CURRENT]" if is_curr else (" [MISSING]" if is_miss else "")
+            meta_txt = "missing folder" if is_miss else _format_instance_summary(Path(inst["path"]))
+            rows.append([str(idx), inst["source"], inst["name"] + tag, meta_txt, inst["path"]])
+        if rows:
+            print_boxed_table(["#", "Source", "Instance", "MC / Loader", "Path"], rows, Color.CYAN)
+        else:
+            print(c("  No instances detected yet. Press [n] to create one!\n", Color.YELLOW))
+
+        print(
+            f"  {c('[#]', Color.CYAN, Color.BOLD)} Switch   "
+            f"{c('[n]', Color.GREEN, Color.BOLD)} New   "
+            f"{c('[c]', Color.BLUE, Color.BOLD)} Clone   "
+            f"{c('[e]', Color.YELLOW, Color.BOLD)} Rename   "
+            f"{c('[d]', Color.RED, Color.BOLD)} Delete   "
+            f"{c('[a]', Color.MAGENTA, Color.BOLD)} Add Path   "
+            f"{c('[b]', Color.GRAY, Color.BOLD)} Back\n"
+        )
         try:
-            raw_path = input(c("  Instance .minecraft path: ", Color.BOLD)).strip().strip('"').strip("'")
-            raw_name = input(c("  Profile name: ", Color.BOLD)).strip()
+            pick = input(c("  Select instance # (or n/c/e/d/a/b): ", Color.BOLD)).strip().lower()
         except (KeyboardInterrupt, EOFError):
             print()
-            return None
-        target = Path(raw_path).expanduser()
-        if not target.is_dir():
-            print(c(f"  [!] Folder not found: {target}\n", Color.RED))
-            return None
-        saved = load_saved_instances()
-        saved.append({"name": raw_name or target.name, "path": str(target), "source": "Saved"})
-        try:
-            save_saved_instances(saved)
-        except OSError as err:
-            print(c(f"  [!] Could not save instance registry: {err}\n", Color.RED))
-            return None
-        new_settings = resolve_startup_settings(minecraft_dir_override=target)
-        new_settings.instance_name = raw_name or target.name
-        return new_settings
+            return current if changed else None
+        if not pick or pick in ("b", "back"):
+            print()
+            return current if changed else None
 
-    num = parse_positive_int(pick)
-    if num is None or num > len(instances):
-        print(c("  Invalid selection.\n", Color.YELLOW))
-        return None
-    chosen = instances[num - 1]
-    new_settings = resolve_startup_settings(minecraft_dir_override=Path(chosen["path"]))
-    new_settings.instance_name = chosen["name"]
-    return new_settings
+        # --- CREATE NEW INSTANCE ---
+        if pick == "n":
+            try:
+                raw_name = input(c("  New instance name: ", Color.BOLD)).strip()
+                if not raw_name:
+                    print(c("  Cancelled (empty name).\n", Color.GRAY))
+                    continue
+                default_dest = _default_instances_root() / _slugify_instance_name(raw_name)
+                raw_dir = input(
+                    c(f"  Folder path (Enter = {default_dest}): ", Color.BOLD)
+                ).strip().strip('"').strip("'")
+                ver = prompt_for_mc_version()
+                ldr, _cf_id = prompt_for_loader(allow_skip=True)
+                ch = prompt_for_release_channel("release")
+            except (KeyboardInterrupt, EOFError):
+                print()
+                continue
+
+            ok, msg, entry = create_instance(
+                raw_name,
+                mc_version=ver,
+                loader=ldr,
+                release_channel=ch,
+                target_dir=Path(raw_dir) if raw_dir else None,
+            )
+            print(c(f"  {'✓' if ok else '[!]'} {msg}", Color.GREEN if ok else Color.RED))
+            if ok and entry:
+                try:
+                    go = input(c("  Switch to this new instance now? (y/n): ", Color.BOLD)).strip().lower()
+                except (KeyboardInterrupt, EOFError):
+                    print()
+                    continue
+                if go in ("y", "yes", ""):
+                    current = resolve_startup_settings(minecraft_dir_override=Path(entry["path"]))
+                    current.instance_name = entry["name"]
+                    return current
+            continue
+
+        # --- CLONE EXISTING INSTANCE ---
+        if pick == "c":
+            if not instances:
+                print(c("  No existing instances to clone.\n", Color.YELLOW))
+                continue
+            try:
+                raw_idx = input(c("  Source instance # to clone: ", Color.BOLD)).strip()
+                s_num = parse_positive_int(raw_idx)
+                if s_num is None or s_num > len(instances):
+                    print(c("  Invalid source instance #.\n", Color.YELLOW))
+                    continue
+                src_inst = instances[s_num - 1]
+                new_name = input(c(f"  Name for clone of '{src_inst['name']}': ", Color.BOLD)).strip()
+                if not new_name:
+                    print(c("  Cancelled.\n", Color.GRAY))
+                    continue
+                inc_saves_raw = input(c("  Include worlds (saves/)? (y/N): ", Color.BOLD)).strip().lower()
+                inc_saves = inc_saves_raw in ("y", "yes")
+            except (KeyboardInterrupt, EOFError):
+                print()
+                continue
+
+            ok, msg, entry = clone_instance(
+                Path(src_inst["path"]),
+                new_name,
+                include_saves=inc_saves,
+            )
+            print(c(f"  {'✓' if ok else '[!]'} {msg}", Color.GREEN if ok else Color.RED))
+            if ok and entry:
+                try:
+                    go = input(c("  Switch to the cloned instance now? (y/n): ", Color.BOLD)).strip().lower()
+                except (KeyboardInterrupt, EOFError):
+                    print()
+                    continue
+                if go in ("y", "yes"):
+                    current = resolve_startup_settings(minecraft_dir_override=Path(entry["path"]))
+                    current.instance_name = entry["name"]
+                    return current
+            continue
+
+        # --- RENAME INSTANCE ---
+        if pick == "e":
+            if not combined:
+                print(c("  No instances to rename.\n", Color.YELLOW))
+                continue
+            try:
+                raw_idx = input(c("  Instance # to rename: ", Color.BOLD)).strip()
+                r_num = parse_positive_int(raw_idx)
+                if r_num is None or r_num > len(combined):
+                    print(c("  Invalid instance #.\n", Color.YELLOW))
+                    continue
+                target_inst = combined[r_num - 1]
+                new_name = input(c(f"  New name for '{target_inst['name']}': ", Color.BOLD)).strip()
+                if not new_name:
+                    print(c("  Cancelled.\n", Color.GRAY))
+                    continue
+                ren_folder = False
+                if (
+                    target_inst["source"] in ("MCM", "Saved")
+                    and target_inst.get("_missing") != "1"
+                    and not is_protected_instance_path(Path(target_inst["path"]))
+                ):
+                    rf_raw = input(c("  Also rename folder on disk? (y/N): ", Color.BOLD)).strip().lower()
+                    ren_folder = rf_raw in ("y", "yes")
+            except (KeyboardInterrupt, EOFError):
+                print()
+                continue
+
+            old_path = Path(target_inst["path"])
+            was_current = same_path(old_path, current.minecraft_dir)
+            ok, msg, entry = rename_instance(old_path, new_name, rename_folder=ren_folder)
+            print(c(f"  {'✓' if ok else '[!]'} {msg}", Color.GREEN if ok else Color.RED))
+            if ok and entry and was_current:
+                new_path = Path(entry["path"])
+                if not same_path(new_path, current.minecraft_dir):
+                    current = resolve_startup_settings(minecraft_dir_override=new_path)
+                current.instance_name = entry["name"]
+                changed = True
+            continue
+
+        # --- DELETE / REMOVE INSTANCE ---
+        if pick == "d":
+            if not combined:
+                print(c("  No instances to delete or remove.\n", Color.YELLOW))
+                continue
+            try:
+                raw_idx = input(c("  Instance # to delete/remove: ", Color.BOLD)).strip()
+                d_num = parse_positive_int(raw_idx)
+                if d_num is None or d_num > len(combined):
+                    print(c("  Invalid instance #.\n", Color.YELLOW))
+                    continue
+                target_inst = combined[d_num - 1]
+                t_path = Path(target_inst["path"])
+                is_miss = target_inst.get("_missing") == "1"
+                print(f"\n  Target: {c(target_inst['name'], Color.BOLD)}  ({target_inst['source']})  {t_path}")
+                if is_miss:
+                    mode = "r"
+                else:
+                    if target_inst["source"] not in ("MCM", "Saved"):
+                        print(
+                            c(
+                                f"  [!] Warning: This is a {target_inst['source']}-managed folder. "
+                                "Deleting files removes it from that launcher too!",
+                                Color.YELLOW,
+                            )
+                        )
+                    print(
+                        f"  {c('[1]', Color.YELLOW, Color.BOLD)} Remove bookmark only (keep all files)\n"
+                        f"  {c('[2]', Color.RED, Color.BOLD)} Permanently delete folder from disk"
+                    )
+                    mode_pick = input(c("  Choose (1/2, Enter = cancel): ", Color.BOLD)).strip()
+                    if mode_pick == "1":
+                        mode = "r"
+                    elif mode_pick == "2":
+                        mode = "p"
+                    else:
+                        print(c("  Cancelled.\n", Color.GRAY))
+                        continue
+
+                delete_files = False
+                if mode == "p":
+                    if is_protected_instance_path(t_path):
+                        print(c(f"  [!] Refusing to delete protected folder: {t_path}\n", Color.RED))
+                        continue
+                    confirm = input(
+                        c("  Type DELETE (all caps) to permanently erase this folder: ", Color.RED, Color.BOLD)
+                    ).strip()
+                    if confirm != "DELETE":
+                        print(c("  Cancelled — nothing was deleted.\n", Color.GRAY))
+                        continue
+                    delete_files = True
+            except (KeyboardInterrupt, EOFError):
+                print()
+                continue
+
+            was_current = same_path(t_path, current.minecraft_dir)
+            ok, msg = delete_instance(t_path, delete_files=delete_files)
+            print(c(f"  {'✓' if ok else '[!]'} {msg}", Color.GREEN if ok else Color.RED))
+            if ok and delete_files and was_current:
+                remaining = discover_minecraft_instances()
+                fallback = Path(remaining[0]["path"]) if remaining else detect_minecraft_dir()
+                current = resolve_startup_settings(minecraft_dir_override=fallback, noninteractive=True)
+                if remaining:
+                    current.instance_name = remaining[0]["name"]
+                print(c(f"  Switched active session to: {current.minecraft_dir}", Color.YELLOW))
+                changed = True
+            continue
+
+        # --- ADD EXISTING CUSTOM PATH ---
+        if pick == "a":
+            try:
+                raw_path = input(c("  Existing .minecraft/instance path: ", Color.BOLD)).strip().strip('"').strip("'")
+                if not raw_path:
+                    print(c("  Cancelled.\n", Color.GRAY))
+                    continue
+                target = Path(raw_path).expanduser()
+                raw_name = input(c(f"  Profile name (Enter = {target.name}): ", Color.BOLD)).strip()
+            except (KeyboardInterrupt, EOFError):
+                print()
+                continue
+            ok, msg, entry = add_saved_instance(raw_name or target.name, target, source="Saved")
+            print(c(f"  {'✓' if ok else '[!]'} {msg}", Color.GREEN if ok else Color.RED))
+            if ok and entry:
+                current = resolve_startup_settings(minecraft_dir_override=Path(entry["path"]))
+                current.instance_name = entry["name"]
+                return current
+            continue
+
+        # --- SWITCH TO EXISTING INSTANCE # ---
+        num = parse_positive_int(pick)
+        if num is None or num > len(combined):
+            print(c("  Invalid selection.\n", Color.YELLOW))
+            continue
+        chosen = combined[num - 1]
+        if chosen.get("_missing") == "1":
+            print(c(f"  [!] Folder missing on disk: {chosen['path']} (press [d] to remove bookmark).\n", Color.RED))
+            continue
+        current = resolve_startup_settings(minecraft_dir_override=Path(chosen["path"]))
+        current.instance_name = chosen["name"]
+        return current
 
 
 # ==============================================================================
@@ -8385,8 +9041,45 @@ def build_cli_parser() -> argparse.ArgumentParser:
     p_imp.add_argument("--dry-run", dest="dry_run", action="store_true", help="Preview without modifying files")
     p_imp.add_argument("--force", dest="force", action="store_true", help="Allow MC version/loader mismatch")
 
-    p_inst = sub.add_parser("instances", help="List detected Minecraft instances")
+    p_inst = sub.add_parser("instances", help="List, create, clone, rename, bookmark, or delete instances")
     p_inst.add_argument("--json", dest="as_json", action="store_true", help="Output JSON")
+    inst_sub = p_inst.add_subparsers(dest="instances_action", required=False)
+
+    p_il = inst_sub.add_parser("list", help="List detected & saved Minecraft instances")
+    p_il.add_argument("--json", dest="as_json", action="store_true", default=argparse.SUPPRESS, help="Output JSON")
+
+    p_ic = inst_sub.add_parser("create", help="Create a new MCM-managed instance")
+    p_ic.add_argument("name", help="Display name for the new instance")
+    p_ic.add_argument("--path", dest="inst_path", default=None, help="Custom folder path (default: ~/.mcm/instances/<slug>)")
+    p_ic.add_argument("--mc", dest="mc_version", default=None, help="Target Minecraft version (e.g. 1.21.4)")
+    p_ic.add_argument("--loader", dest="loader", default=None, help="Mod loader (fabric/neoforge/forge/quilt)")
+    p_ic.add_argument("--channel", dest="channel", default="release", help="Release channel (release/beta/alpha/latest)")
+    p_ic.add_argument("--json", dest="as_json", action="store_true", default=argparse.SUPPRESS, help="Output JSON")
+
+    p_ir = inst_sub.add_parser("rename", help="Rename an instance profile (and optionally its folder)")
+    p_ir.add_argument("target", help="Existing instance name or path")
+    p_ir.add_argument("new_name", help="New display name")
+    p_ir.add_argument("--rename-folder", action="store_true", help="Also rename the folder on disk (MCM/Saved only)")
+    p_ir.add_argument("--json", dest="as_json", action="store_true", default=argparse.SUPPRESS, help="Output JSON")
+
+    p_icl = inst_sub.add_parser("clone", help="Clone an existing instance into a new MCM instance")
+    p_icl.add_argument("target", help="Source instance name or path")
+    p_icl.add_argument("new_name", help="Name for the cloned instance")
+    p_icl.add_argument("--path", dest="inst_path", default=None, help="Custom destination folder")
+    p_icl.add_argument("--include-saves", action="store_true", help="Copy saves/ worlds into the clone")
+    p_icl.add_argument("--include-backups", action="store_true", help="Copy MCM_BACKUPS/ into the clone")
+    p_icl.add_argument("--json", dest="as_json", action="store_true", default=argparse.SUPPRESS, help="Output JSON")
+
+    p_id = inst_sub.add_parser("delete", help="Remove an instance bookmark or delete its folder")
+    p_id.add_argument("target", help="Instance name or path")
+    p_id.add_argument("--delete-files", action="store_true", help="Permanently delete the folder from disk")
+    p_id.add_argument("--yes", action="store_true", help="Confirm permanent deletion in non-interactive mode")
+    p_id.add_argument("--json", dest="as_json", action="store_true", default=argparse.SUPPRESS, help="Output JSON")
+
+    p_ia = inst_sub.add_parser("add", help="Bookmark an existing Minecraft instance folder")
+    p_ia.add_argument("inst_path", help="Path to existing .minecraft/instance directory")
+    p_ia.add_argument("--name", dest="name", default=None, help="Profile display name")
+    p_ia.add_argument("--json", dest="as_json", action="store_true", default=argparse.SUPPRESS, help="Output JSON")
     return parser
 
 
@@ -8394,25 +9087,102 @@ def run_cli_command(args: argparse.Namespace) -> int:
     """Execute a direct CLI subcommand and return a POSIX exit code."""
     cmd = args.command
     if cmd == "instances":
-        insts = discover_minecraft_instances()
-        if args.as_json:
-            print(json.dumps(insts, indent=2))
-        elif not insts:
-            print("No Minecraft instances detected.")
-        else:
-            print_boxed_table(
-                ["Launcher", "Name", "Path"],
-                [[i["source"], i["name"], i["path"]] for i in insts],
-                Color.CYAN,
-            )
-        return 0
+        act = getattr(args, "instances_action", None) or "list"
+        as_json = bool(getattr(args, "as_json", False))
 
-    settings = resolve_startup_settings(
-        minecraft_dir_override=Path(args.mc_dir) if getattr(args, "mc_dir", None) else None,
-        mc_version_override=getattr(args, "mc_version", None),
-        loader_override=getattr(args, "loader", None),
-        noninteractive=True,
-    )
+        if act == "list":
+            insts = discover_minecraft_instances()
+            missing = list_missing_saved_instances()
+            if as_json:
+                print(json.dumps(insts, indent=2))
+            elif not insts and not missing:
+                print("No Minecraft instances detected.")
+            else:
+                if insts:
+                    print_boxed_table(
+                        ["Source", "Name", "MC / Loader", "Path"],
+                        [[i["source"], i["name"], _format_instance_summary(Path(i["path"])), i["path"]] for i in insts],
+                        Color.CYAN,
+                    )
+                if missing:
+                    print(c("  Missing saved bookmarks (use `instances delete <name>` to clean up):", Color.YELLOW))
+                    for m in missing:
+                        print(f"    - {m['name']} ({m['path']})")
+            return 0
+
+        if act == "create":
+            ok, msg, entry = create_instance(
+                args.name,
+                mc_version=args.mc_version,
+                loader=args.loader,
+                release_channel=args.channel,
+                target_dir=Path(args.inst_path) if args.inst_path else None,
+            )
+            print(json.dumps({"ok": ok, "message": msg, "instance": entry}, indent=2) if as_json else msg)
+            return 0 if ok else 1
+
+        if act == "add":
+            target = Path(args.inst_path).expanduser()
+            ok, msg, entry = add_saved_instance(args.name or target.name, target, source="Saved")
+            print(json.dumps({"ok": ok, "message": msg, "instance": entry}, indent=2) if as_json else msg)
+            return 0 if ok else 1
+
+        if act == "rename":
+            found = resolve_instance_target(args.target)
+            if not found:
+                msg = f"Instance not found: {args.target}"
+                print(json.dumps({"ok": False, "message": msg}, indent=2) if as_json else msg, file=sys.stderr if not as_json else sys.stdout)
+                return 1
+            ok, msg, entry = rename_instance(
+                Path(found["path"]),
+                args.new_name,
+                rename_folder=bool(args.rename_folder),
+            )
+            print(json.dumps({"ok": ok, "message": msg, "instance": entry}, indent=2) if as_json else msg)
+            return 0 if ok else 1
+
+        if act == "clone":
+            found = resolve_instance_target(args.target)
+            if not found:
+                msg = f"Source instance not found: {args.target}"
+                print(json.dumps({"ok": False, "message": msg}, indent=2) if as_json else msg, file=sys.stderr if not as_json else sys.stdout)
+                return 1
+            ok, msg, entry = clone_instance(
+                Path(found["path"]),
+                args.new_name,
+                target_dir=Path(args.inst_path) if args.inst_path else None,
+                include_saves=bool(args.include_saves),
+                include_backups=bool(args.include_backups),
+            )
+            print(json.dumps({"ok": ok, "message": msg, "instance": entry}, indent=2) if as_json else msg)
+            return 0 if ok else 1
+
+        if act == "delete":
+            found = resolve_instance_target(args.target)
+            if not found:
+                msg = f"Instance not found: {args.target}"
+                print(json.dumps({"ok": False, "message": msg}, indent=2) if as_json else msg, file=sys.stderr if not as_json else sys.stdout)
+                return 1
+            if args.delete_files and not args.yes:
+                msg = "Refusing to permanently delete instance files without --yes."
+                print(json.dumps({"ok": False, "message": msg}, indent=2) if as_json else msg, file=sys.stderr if not as_json else sys.stdout)
+                return 1
+            ok, msg = delete_instance(Path(found["path"]), delete_files=bool(args.delete_files))
+            print(json.dumps({"ok": ok, "message": msg}, indent=2) if as_json else msg)
+            return 0 if ok else 1
+
+        return 1
+
+    try:
+        settings = resolve_startup_settings(
+            minecraft_dir_override=Path(args.mc_dir) if getattr(args, "mc_dir", None) else None,
+            mc_version_override=getattr(args, "mc_version", None),
+            loader_override=getattr(args, "loader", None),
+            noninteractive=True,
+        )
+    except ValueError as err:
+        print(f"Error: {err}", file=sys.stderr)
+        return 1
 
     if cmd == "doctor":
         rep = run_doctor(settings)
@@ -8434,6 +9204,9 @@ def run_cli_command(args: argparse.Namespace) -> int:
                     print(f"{s['name']}  ({len(s['entries'])} entries, {format_bytes(s['size_bytes'])})")
             return 0
         if args.backup_action == "prune":
+            if args.keep < 0:
+                print("--keep must be 0 or greater.", file=sys.stderr)
+                return 1
             rem, freed = prune_backup_snapshots(settings.backup_root, keep_newest=args.keep)
             print(f"Pruned {rem} snapshot(s), freed {format_bytes(freed)}.")
             return 0
@@ -8960,16 +9733,25 @@ def run_main_menu(settings: AppSettings) -> None:
         elif choice == "d":
             doctor_menu(settings, states)
         elif choice == "i":
+            prev_dir = settings.minecraft_dir
             new_settings = switch_instance_menu(settings)
             if new_settings is not None:
                 settings = new_settings
-                states = {cfg.key: _new_category_state() for cfg in settings.content_types}
-                print(c(f"\n  Switched to instance: {settings.minecraft_dir}\n", Color.GREEN, Color.BOLD))
+                if not same_path(prev_dir, settings.minecraft_dir):
+                    states = {cfg.key: _new_category_state() for cfg in settings.content_types}
+                print(
+                    c(
+                        f"\n  Active instance: {settings.instance_name or settings.minecraft_dir.name} "
+                        f"({settings.minecraft_dir})\n",
+                        Color.GREEN,
+                        Color.BOLD,
+                    )
+                )
         elif choice == "m":
             modpack_menu(settings, states)
         elif choice == "s":
             settings_menu(settings, states)
-        elif choice in ("5", "q", "quit"):
+        elif choice in ("q", "quit"):
             print(c("\nGoodbye! Happy gaming.\n", Color.CYAN, Color.BOLD))
             return
         else:

@@ -28,7 +28,7 @@ A **zero-dependency Python 3.10+ command-line manager** for updating, searching,
 - **Transactional Downloads & Selective Updates** — Downloads into unique `.part` files with a live progress bar, checks `Content-Length`, hashes, and ZIP/JAR integrity, supports choosing/skipping updates (`1,3,5`, `2-4`, `-2`) and dry-run preview (`d`), aborts batches cleanly if any download fails, refuses to overwrite unrelated files, and rolls back automatically on swap failure or Ctrl+C.
 - **Backups & Transactional Restore (`[b]`)** — Writes `mcm_manifest.json` inside `.minecraft/MCM_BACKUPS/<snapshot>/` recording replaced, added, and deleted files. List snapshot sizes/dates, restore full batches or individual files (with automatic `pre_restore_*` safety backups and rollback), and prune old snapshots.
 - **Health Check / Doctor (`[d]`)** — Diagnoses corrupt ZIP/JARs, duplicate mod IDs, Fabric/Forge/NeoForge loader mismatches, missing cached required dependencies, disabled counts, and leftover `.part` temp files (with cleanup).
-- **Instance / Profile Switcher (`[i]`)** — Auto-detects Vanilla, Prism Launcher, MultiMC, Modrinth App, and CurseForge instances, plus custom saved profiles.
+- **Instance / Profile Manager (`[i]`)** — Create new MCM-managed instances, clone existing setups (with optional worlds/backups), rename profiles (and folders for MCM/Saved instances), remove bookmarks or permanently delete folders (with `DELETE` confirmation and protected-path guards), plus auto-detect Vanilla, Prism Launcher, MultiMC, Modrinth App, and CurseForge instances.
 - **Modpack `.mrpack` Import & Export (`[m]`)** — Exports mods to Modrinth `.mrpack` v1 archives (with optional local overrides) and safely imports `.mrpack` archives transactionally with path-traversal protection and undo manifests.
 - **Persistent Settings, Pins & Ignores (`mcm_config.json`)** — Remembers instance path, MC version, loader, release channel, selected world datapacks folder, pinned versions, and ignored items *(without saving plaintext API keys)*. Shows a one-line quick-switcher on each launch (`Enter` to continue, `v`/`l`/`c`/`i` to switch version/loader/channel/instance), and includes `[s] Settings` on the Main Menu.
 - **Enable / Disable Toggle (`[t]`)** — Toggles `.jar`, `.zip`, and folder packs using `.disabled` suffixes and keeps `options.txt` `resourcePacks` synced for resource packs.
@@ -211,6 +211,12 @@ python mcm.py backup prune --keep 5
 python mcm.py export mypack.mrpack --include-local
 python mcm.py import mypack.mrpack --dry-run
 python mcm.py instances --json
+python mcm.py instances create "Survival 1.21.4" --mc 1.21.4 --loader fabric
+python mcm.py instances clone "Survival 1.21.4" "Testing Copy" --include-saves
+python mcm.py instances rename "Testing Copy" "Lab Pack" --rename-folder
+python mcm.py instances add "C:\path\to\instance" --name "Custom"
+python mcm.py instances delete "Lab Pack"                  # bookmark only (safe)
+python mcm.py instances delete "Lab Pack" --delete-files --yes
 ```
 
 ---
