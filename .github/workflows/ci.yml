@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  python-tests:
+    name: Python ${{ matrix.python-version }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+        include:
+          - os: windows-latest
+            python-version: "3.12"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Verify Python 3.10 AST compatibility
+        run: python -c "import ast, pathlib; [ast.parse(p.read_text(encoding='utf-8'), filename=str(p), feature_version=(3, 10)) for p in [pathlib.Path('mcm.py'), *sorted(pathlib.Path('mcm_core').glob('*.py'))]]"
+      - name: Run unit tests
+        run: python -m unittest discover -v
+
+  node-wrapper:
+    name: Node.js wrapper & npm package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Syntax-check bin/mcm.js
+        run: node --check bin/mcm.js
+      - name: Smoke-test npm launcher
+        run: node bin/mcm.js --help
+      - name: Verify npm tarball contents
+        run: npm pack --dry-run

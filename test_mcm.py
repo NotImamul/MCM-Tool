@@ -2335,5 +2335,349 @@ class TestInstanceManagementAndAuditFixes(unittest.TestCase):
             self.assertEqual(settings.instance_name, "Pretty Profile Name")
 
 
+class TestV2Features(unittest.TestCase):
+    def test_keepalive_pool_reuses_connection_and_handles_redirects(self) -> None:
+        import http.server
+        import threading
+
+        hit_count = 0
+        seen_client_ports: set[int] = set()
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                nonlocal hit_count
+                hit_count += 1
+                seen_client_ports.add(self.client_address[1])
+                if self.path == "/redir":
+                    self.send_response(302)
+                    self.send_header("Location", "/data")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                body = json.dumps({"ok": True, "hit": hit_count}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            r1 = mcm.http_json(f"http://127.0.0.1:{port}/data")
+            r2 = mcm.http_json(f"http://127.0.0.1:{port}/data")
+            r3 = mcm.http_json(f"http://127.0.0.1:{port}/redir")
+            self.assertTrue(r1["ok"] and r2["ok"] and r3["ok"])
+            self.assertEqual(r1["hit"], 1)
+            self.assertEqual(r2["hit"], 2)
+            self.assertEqual(r3["hit"], 4)
+            # All 4 HTTP/1.1 requests on the same thread reused 1 TCP connection!
+            self.assertEqual(len(seen_client_ports), 1)
+            # Non-http(s) schemes rejected cleanly.
+            with self.assertRaises(RuntimeError):
+                mcm.http_json("file:///etc/passwd")
+        finally:
+            mcm.close_keepalive_connections()
+            server.shutdown()
+            server.server_close()
+
+    def test_crash_log_analyzer_detects_common_failures(self) -> None:
+        sample_log = """
+[12:00:00] [main/INFO]: Loading Minecraft 1.21.4 with Fabric Loader 0.16.9
+Java Version: 17.0.10
+Mod 'Sodium Extra' (sodium-extra) requires version 0.6.0 or later of mod 'Sodium' (sodium), which is missing!
+Mod 'Iris' (iris) requires version 1.21.4 of 'minecraft', but only the wrong version is present: 1.21.1!
+java.lang.UnsupportedClassVersionError: net/example/Mod has been compiled by a more recent version of the Java Runtime (class file version 65.0)
+org.spongepowered.asm.mixin.transformer.throwables.MixinApplyError: Mixin from mod brokenmod failed
+java.lang.OutOfMemoryError: Java heap space
+Duplicate mods found: Mod ID: 'fabric-api'
+"""
+        findings, env = mcm.parse_log_findings(sample_log, source="logs/latest.log")
+        codes = {f["code"] for f in findings}
+        self.assertEqual(env["mc_version"], "1.21.4")
+        self.assertEqual(env["loader"], "fabric")
+        self.assertIn("missing_dep", codes)
+        self.assertIn("wrong_mc_version", codes)
+        self.assertIn("wrong_java", codes)
+        self.assertIn("mixin_error", codes)
+        self.assertIn("out_of_memory", codes)
+        self.assertIn("duplicate_mod", codes)
+        java_f = next(f for f in findings if f["code"] == "wrong_java")
+        self.assertIn("Java 21", java_f["title"])
+        dup_f = next(f for f in findings if f["code"] == "duplicate_mod")
+        self.assertEqual(dup_f["title"], "Duplicate mod ID detected: fabric-api")
+        dep_f = next(f for f in findings if f["code"] == "missing_dep")
+        self.assertIn("sodium", dep_f["suggested_mods"])
+
+        with tempfile.TemporaryDirectory() as td:
+            mc_dir = Path(td) / ".minecraft"
+            (mc_dir / "logs").mkdir(parents=True)
+            (mc_dir / "logs" / "latest.log").write_text(sample_log, encoding="utf-8")
+            rep = mcm.analyze_logs(mc_dir)
+            self.assertGreaterEqual(rep["error_count"], 5)
+            self.assertIn("sodium", rep["suggested_mods"])
+            parser = mcm.build_cli_parser()
+            self.assertEqual(
+                mcm.run_cli_command(parser.parse_args(["logs", "--dir", str(mc_dir), "--mc", "1.21.4", "--loader", "fabric", "--json"])),
+                1,
+            )
+
+    def test_migration_checker_classifies_ready_prerelease_blocking_unknown(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mc_dir = Path(td) / ".minecraft"
+            mods_dir = mc_dir / "mods"
+            mods_dir.mkdir(parents=True)
+            for fname, mid in (
+                ("ready.jar", "ready_mod"),
+                ("pre.jar", "pre_mod"),
+                ("block.jar", "block_mod"),
+                ("local.jar", "local_mod"),
+            ):
+                (mods_dir / fname).write_bytes(_make_zip_bytes({"fabric.mod.json": json.dumps({"id": mid, "version": "1.0"})}))
+
+            settings = mcm.resolve_startup_settings(
+                minecraft_dir_override=mc_dir,
+                mc_version_override="1.21.4",
+                loader_override="fabric",
+                noninteractive=True,
+            )
+
+            def fake_mr(items: list[dict], cfg: mcm.ContentConfig) -> tuple[bool, list[str], dict[int, dict]]:
+                res: dict[int, dict] = {}
+                for it in items:
+                    fn = it["filename"]
+                    if fn == "ready.jar":
+                        res[id(it)] = {"project_id": "p1", "status": "update_available", "installed_compat": False, "latest_version": "2.0", "release_type": "release", "url": "https://modrinth.com/mod/ready"}
+                    elif fn == "pre.jar":
+                        if cfg.release_channel == "release":
+                            res[id(it)] = {"project_id": "p2", "status": "no_update", "installed_compat": False, "url": "https://modrinth.com/mod/pre"}
+                        else:
+                            res[id(it)] = {"project_id": "p2", "status": "update_available", "installed_compat": False, "latest_version": "2.0-beta.1", "release_type": "beta", "url": "https://modrinth.com/mod/pre"}
+                    elif fn == "block.jar":
+                        res[id(it)] = {"project_id": "p3", "status": "no_update", "installed_compat": False, "url": "https://modrinth.com/mod/block"}
+                return True, [], res
+
+            with mock.patch.object(mcm, "check_modrinth", side_effect=fake_mr), \
+                 mock.patch.object(mcm, "CURSEFORGE_API_KEY", ""):
+                rep = mcm.check_migration(settings, "1.21.8")
+
+            by_file = {e["filename"]: e["status"] for e in rep["items"]}
+            self.assertEqual(by_file["ready.jar"], "ready")
+            self.assertEqual(by_file["pre.jar"], "pre_release")
+            self.assertEqual(by_file["block.jar"], "blocking")
+            self.assertEqual(by_file["local.jar"], "unknown")
+            self.assertEqual(rep["verdict"], "blocked")
+
+    def test_lockfile_export_check_and_apply_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mc_dir = Path(td) / ".minecraft"
+            mods_dir = mc_dir / "mods"
+            mods_dir.mkdir(parents=True)
+            jar_bytes = _make_zip_bytes({"fabric.mod.json": json.dumps({"id": "demo", "version": "1.0"})})
+            jar_sha512 = hashlib.sha512(jar_bytes).hexdigest()
+            jar_path = mods_dir / "demo-1.0.jar"
+            jar_path.write_bytes(jar_bytes)
+
+            settings = mcm.resolve_startup_settings(
+                minecraft_dir_override=mc_dir,
+                mc_version_override="1.21.4",
+                loader_override="fabric",
+                noninteractive=True,
+            )
+
+            def fake_http(url: str, **kwargs: object) -> object:
+                if "version_files" in url:
+                    return {
+                        jar_sha512: {
+                            "id": "v1",
+                            "project_id": "proj1",
+                            "files": [{"url": "https://cdn.example.com/demo-1.0.jar", "hashes": {"sha512": jar_sha512}}],
+                            "dependencies": [],
+                        }
+                    }
+                return {}
+
+            with mock.patch.object(mcm, "http_json", side_effect=fake_http), \
+                 mock.patch.object(mcm, "CURSEFORGE_API_KEY", ""):
+                ok, msg, info = mcm.export_lockfile(settings)
+            self.assertTrue(ok, msg)
+            self.assertEqual(info["downloadable"], 1)
+
+            st_ok = mcm.check_lockfile(settings)
+            self.assertTrue(st_ok["in_sync"])
+
+            # Delete file, verify missing, add extra file, check extra category is accurate.
+            jar_path.unlink()
+            extra_path = mods_dir / "extra.jar"
+            extra_path.write_bytes(_make_zip_bytes({"fabric.mod.json": json.dumps({"id": "extra", "version": "1.0"})}))
+            st_drift = mcm.check_lockfile(settings)
+            self.assertFalse(st_drift["in_sync"])
+            self.assertEqual(len(st_drift["missing"]), 1)
+            self.assertEqual(st_drift["extra"][0]["category"], "mods")
+
+            # Restore via apply_lockfile + verify backup manifest matches restore_backup_snapshot schema.
+            def fake_dl(url: str, temp_path: Path, **kwargs: object) -> None:
+                temp_path.write_bytes(jar_bytes)
+
+            with mock.patch.object(mcm, "download_file", side_effect=fake_dl):
+                ok_dry, _, dry_info = mcm.apply_lockfile(settings, dry_run=True)
+                self.assertTrue(ok_dry)
+                self.assertEqual(dry_info["would_restore"], ["demo-1.0.jar"])
+                ok_app, msg_app, app_info = mcm.apply_lockfile(settings, dry_run=False)
+            self.assertTrue(ok_app, msg_app)
+            self.assertTrue(jar_path.is_file())
+            manifest = json.loads((Path(app_info["backup_dir"]) / mcm.BACKUP_MANIFEST_FILENAME).read_text(encoding="utf-8"))
+            self.assertEqual(manifest["entries"][0]["action"], "added")
+            self.assertEqual(manifest["entries"][0]["installed_path"], str(jar_path))
+
+    def test_instance_diff_detects_missing_extra_version_and_disabled(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            a = Path(td) / "instA"
+            b = Path(td) / "instB"
+            (a / "mods").mkdir(parents=True)
+            (b / "mods").mkdir(parents=True)
+            mcm.save_instance_config(a, {"mc_version": "1.21.4", "modrinth_loader": "fabric"})
+            mcm.save_instance_config(b, {"mc_version": "1.21.8", "modrinth_loader": "neoforge"})
+
+            same_jar = _make_zip_bytes({"fabric.mod.json": json.dumps({"id": "same", "version": "1.0"})})
+            only_a = _make_zip_bytes({"fabric.mod.json": json.dumps({"id": "onlya", "version": "1.0"})})
+            only_b = _make_zip_bytes({"fabric.mod.json": json.dumps({"id": "onlyb", "version": "1.0"})})
+            ver_1 = _make_zip_bytes({"fabric.mod.json": json.dumps({"id": "diffmod", "version": "1.0"})})
+            ver_2 = _make_zip_bytes({"fabric.mod.json": json.dumps({"id": "diffmod", "version": "2.0"})})
+
+            (a / "mods" / "same.jar").write_bytes(same_jar)
+            (b / "mods" / "same.jar.disabled").write_bytes(same_jar)
+            (a / "mods" / "onlya.jar").write_bytes(only_a)
+            (b / "mods" / "onlyb.jar").write_bytes(only_b)
+            (a / "mods" / "diff-1.0.jar").write_bytes(ver_1)
+            (b / "mods" / "diff-2.0.jar").write_bytes(ver_2)
+
+            res = mcm.diff_instances(a, b, categories=["mods"])
+            self.assertEqual(res["instance_a"]["loader"], "fabric")
+            self.assertEqual(res["instance_b"]["loader"], "neoforge")
+            self.assertEqual(res["totals"]["only_a"], 1)
+            self.assertEqual(res["totals"]["only_b"], 1)
+            self.assertEqual(res["totals"]["version_diff"], 1)
+            self.assertEqual(res["totals"]["disabled_diff"], 1)
+
+    def test_server_pack_export_excludes_client_only_mods(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mc_dir = Path(td) / ".minecraft"
+            mods_dir = mc_dir / "mods"
+            mods_dir.mkdir(parents=True)
+            srv_bytes = _make_zip_bytes({"fabric.mod.json": json.dumps({"id": "lithium", "version": "1.0"})})
+            cli_bytes = _make_zip_bytes({"fabric.mod.json": json.dumps({"id": "sodium", "version": "1.0"})})
+            unk_bytes = _make_zip_bytes({"fabric.mod.json": json.dumps({"id": "mystery_addon", "version": "1.0"})})
+            (mods_dir / "lithium.jar").write_bytes(srv_bytes)
+            (mods_dir / "sodium.jar").write_bytes(cli_bytes)
+            (mods_dir / "mystery.jar").write_bytes(unk_bytes)
+
+            h_srv = hashlib.sha512(srv_bytes).hexdigest()
+            h_cli = hashlib.sha512(cli_bytes).hexdigest()
+
+            settings = mcm.resolve_startup_settings(
+                minecraft_dir_override=mc_dir,
+                mc_version_override="1.21.4",
+                loader_override="fabric",
+                noninteractive=True,
+            )
+
+            def fake_http(url: str, **kwargs: object) -> object:
+                if "version_files" in url:
+                    return {h_srv: {"project_id": "p_srv"}, h_cli: {"project_id": "p_cli"}}
+                if "/v2/projects?ids=" in url:
+                    return [
+                        {"id": "p_srv", "slug": "lithium", "client_side": "optional", "server_side": "required"},
+                        {"id": "p_cli", "slug": "sodium", "client_side": "required", "server_side": "unsupported"},
+                    ]
+                return []
+
+            out_zip = Path(td) / "server.zip"
+            with mock.patch.object(mcm, "http_json", side_effect=fake_http):
+                ok, msg, summary = mcm.export_server_pack(settings, out_zip, include_review=False)
+            self.assertTrue(ok, msg)
+            self.assertEqual(summary["server_ok"], 1)
+            self.assertEqual(summary["client_only_excluded"], 1)
+            self.assertEqual(summary["review_count"], 1)
+            with zipfile.ZipFile(out_zip, "r") as zf:
+                names = set(zf.namelist())
+            self.assertIn("mods/lithium.jar", names)
+            self.assertIn("server_export_report.txt", names)
+            self.assertNotIn("mods/sodium.jar", names)
+            self.assertNotIn("mods/mystery.jar", names)
+
+    def test_switch_instance_menu_does_not_shadow_instances_module(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mc_dir = Path(td) / ".minecraft"
+            mc_dir.mkdir()
+            settings = mcm.resolve_startup_settings(
+                minecraft_dir_override=mc_dir,
+                mc_version_override="1.21.4",
+                loader_override="fabric",
+                noninteractive=True,
+            )
+            with mock.patch("builtins.input", return_value="b"):
+                res = mcm.switch_instance_menu(settings)
+            self.assertIsNone(res)
+
+    def test_v2_report_printers_and_cli_flags(self) -> None:
+        import contextlib
+        parser = mcm.build_cli_parser()
+        with tempfile.TemporaryDirectory() as td:
+            mc_a = Path(td) / "instA"
+            mc_b = Path(td) / "instB"
+            (mc_a / "logs").mkdir(parents=True)
+            (mc_a / "mods").mkdir(parents=True)
+            (mc_b / "mods").mkdir(parents=True)
+            (mc_a / "logs" / "latest.log").write_text("[main/INFO]: Loading Minecraft 1.21.4 with Fabric Loader 0.16.9\n", encoding="utf-8")
+            settings = mcm.resolve_startup_settings(
+                minecraft_dir_override=mc_a,
+                mc_version_override="1.21.4",
+                loader_override="fabric",
+                noninteractive=True,
+            )
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                mcm.print_log_report(mcm.analyze_logs(mc_a))
+                mcm.print_migration_report(
+                    {
+                        "from_mc": "1.21.4",
+                        "target_mc": "1.21.8",
+                        "loader": "fabric",
+                        "channel": "release",
+                        "categories": ["mods"],
+                        "counts": {"ready": 1, "pre_release": 0, "blocking": 0, "api_error": 0, "unknown": 0, "ignored": 0, "disabled_skipped": 0},
+                        "ready_percent": 100.0,
+                        "verdict": "ready",
+                        "warnings": [],
+                        "items": [{"name": "Sodium", "status": "ready", "platform": "modrinth", "target_version": "0.6.13", "release_type": "release", "url": ""}],
+                    }
+                )
+                mcm.print_instance_diff(mcm.diff_instances(mc_a, mc_b))
+                mcm.print_server_export_report(
+                    {"warnings": [], "server_ok": [], "client_only": [{"filename": "sodium.jar", "source": "modrinth_api"}], "review": []}
+                )
+                rc_doc = mcm.run_cli_command(parser.parse_args(["doctor", "--dir", str(mc_a), "--mc", "1.21.4", "--loader", "fabric", "--logs", "--json"]))
+                rc_diff = mcm.run_cli_command(parser.parse_args(["diff", str(mc_a), str(mc_b), "--json"]))
+                rc_lock = mcm.run_cli_command(parser.parse_args(["lock", "export", "--dir", str(mc_a), "--mc", "1.21.4", "--loader", "fabric", "--no-lookup", "--json"]))
+                rc_chk = mcm.run_cli_command(parser.parse_args(["lock", "check", "--dir", str(mc_a), "--mc", "1.21.4", "--loader", "fabric", "--json"]))
+                mcm.print_lock_check(mcm.check_lockfile(settings))
+                rc_srv = mcm.run_cli_command(parser.parse_args(["export", str(Path(td) / "srv.zip"), "--server", "--dir", str(mc_a), "--mc", "1.21.4", "--loader", "fabric", "--json"]))
+
+            self.assertEqual(rc_doc, 0)
+            self.assertEqual(rc_diff, 0)
+            self.assertEqual(rc_lock, 0)
+            self.assertEqual(rc_chk, 0)
+            self.assertEqual(rc_srv, 0)
+            self.assertTrue((Path(td) / "srv.zip").is_file())
+
+
 if __name__ == "__main__":
     unittest.main()

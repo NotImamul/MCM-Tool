@@ -20,7 +20,8 @@ A **zero-dependency Python 3.10+ command-line manager** for updating, searching,
 
 ## Features
 
-- **Zero External Dependencies** — Runs on the Python standard library alone (`pip install` not needed).
+- **Zero External Dependencies** — Runs on the Python standard library alone (`pip install` not needed), cleanly split into `mcm_core/` behind the single `mcm.py` launcher.
+- **Fast Thread-Local HTTP Keep-Alive** — Reuses TLS connections across parallel API worker threads for faster update and migration checks (with automatic proxy fallback and stale-socket recovery).
 - **Dual-Platform Support** — Checks, searches, and downloads from **Modrinth** (no API key required) and **CurseForge** (optional free API key) in parallel with chunked batch requests, paginated relevance-ranked search, changelogs/details (`i #`), and version picking/downgrades (`v #`).
 - **Exact File Matching** — Identifies installed files using streaming **SHA-512** hashes on Modrinth and **MurmurHash2** fingerprints (seed `1`, whitespace-stripped) on CurseForge, with size/hash disambiguation for fingerprint collisions.
 - **Full Mod Metadata Support** — Reads `fabric.mod.json`, `quilt.mod.json`, `META-INF/neoforge.mods.toml`, `META-INF/mods.toml` (including multi-mod JARs and `${file.jarVersion}` from `MANIFEST.MF`), and `pack.mcmeta` (`pack_format`, `supported_formats`, `min_format`/`max_format`).
@@ -28,11 +29,13 @@ A **zero-dependency Python 3.10+ command-line manager** for updating, searching,
 - **Transactional Downloads & Selective Updates** — Downloads into unique `.part` files with a live progress bar, checks `Content-Length`, hashes, and ZIP/JAR integrity, supports choosing/skipping updates (`1,3,5`, `2-4`, `-2`) and dry-run preview (`d`), aborts batches cleanly if any download fails, refuses to overwrite unrelated files, and rolls back automatically on swap failure or Ctrl+C.
 - **Backups & Transactional Restore (`[b]`)** — Writes `mcm_manifest.json` inside `.minecraft/MCM_BACKUPS/<snapshot>/` recording replaced, added, and deleted files. List snapshot sizes/dates, restore full batches or individual files (with automatic `pre_restore_*` safety backups and rollback), and prune old snapshots.
 - **Health Check / Doctor (`[d]`)** — Diagnoses corrupt ZIP/JARs, duplicate mod IDs, Fabric/Forge/NeoForge loader mismatches, missing cached required dependencies, disabled counts, and leftover `.part` temp files (with cleanup).
-- **Instance / Profile Manager (`[i]`)** — Create new MCM-managed instances, clone existing setups (with optional worlds/backups), rename profiles (and folders for MCM/Saved instances), remove bookmarks or permanently delete folders (with `DELETE` confirmation and protected-path guards), plus auto-detect Vanilla, Prism Launcher, MultiMC, Modrinth App, and CurseForge instances.
-- **Modpack `.mrpack` Import & Export (`[m]`)** — Exports mods to Modrinth `.mrpack` v1 archives (with optional local overrides) and safely imports `.mrpack` archives transactionally with path-traversal protection and undo manifests.
+- **Crash & Log Analyzer (`[l]` / `logs` / `doctor --logs`)** — Reads `logs/latest.log`, newest `crash-reports/crash-*.txt`, and `hs_err_pid*.log`, translating missing dependencies (with an interactive install shortcut), duplicate mod IDs, wrong Java/MC/loader versions, mixin errors, API mismatches, OOMs, and GPU driver crashes into plain English.
+- **MC Version Migration Checker (`[u]` / `migrate <mc>`)** — Checks your instance against a target Minecraft version & loader, clearly separating **Ready**, **Pre-release only (beta/alpha)**, **Blocking**, **Unknown**, and **API errors**.
+- **Instance / Profile Manager & Diff (`[i]` / `instances` / `diff`)** — Create new MCM-managed instances, clone existing setups (with optional worlds/backups), rename profiles/folders, remove bookmarks or permanently delete folders (with `DELETE` confirmation and protected-path guards), auto-detect Vanilla/Prism/MultiMC/Modrinth App/CurseForge instances, and compare any two instances side-by-side (`[v] Diff`).
+- **Modpacks, Lockfiles & Server Export (`[m]`)** — Export/import Modrinth `.mrpack` v1 archives transactionally, snapshot/verify/restore reproducible `mcm.lock.json` lockfiles with SHA-512 verification, and export server packs (`export --server`) that exclude client-only mods using Modrinth side metadata.
 - **Persistent Settings, Pins & Ignores (`mcm_config.json`)** — Remembers instance path, MC version, loader, release channel, selected world datapacks folder, pinned versions, and ignored items *(without saving plaintext API keys)*. Shows a one-line quick-switcher on each launch (`Enter` to continue, `v`/`l`/`c`/`i` to switch version/loader/channel/instance), and includes `[s] Settings` on the Main Menu.
 - **Enable / Disable Toggle (`[t]`)** — Toggles `.jar`, `.zip`, and folder packs using `.disabled` suffixes and keeps `options.txt` `resourcePacks` synced for resource packs.
-- **Direct CLI Commands** — Use `mcm.py` interactively or pass subcommands (`scan`, `update`, `search`, `doctor`, `backup`, `export`, `import`, `instances`) with `--json` and `--dry-run` flags.
+- **Direct CLI Commands & CI** — Use `mcm.py` interactively or pass subcommands (`scan`, `update`, `search`, `doctor`, `logs`, `migrate`, `diff`, `lock`, `backup`, `export`, `import`, `instances`) with `--json` and `--dry-run` flags. Verified automatically via GitHub Actions CI across Python 3.10–3.14 + Node.js.
 - **Polish & Cross-Platform Safety** — Compact ASCII banner + status strip, threaded API spinners, ANSI-aware boxed status tables, breadcrumbs (`Main › Mods › Search`), consistent `b`/`q`/`r` keys, `NO_COLOR`/non-TTY detection, and ASCII fallback when Unicode isn't supported.
 
 ---
@@ -79,11 +82,11 @@ Or run without installing globally:
 npx mc-content-manager
 ```
 
-*(Note: the npm wrapper launches `mcm.py` with your installed Python 3.10+ — no JavaScript dependencies are downloaded.)*
+*(Note: the npm wrapper launches `mcm.py` and its bundled `mcm_core/` modules with your installed Python 3.10+ — no JavaScript dependencies are downloaded.)*
 
 ### First-Time Setup
 
-Follow the first-time setup prompt (unless pre-configured inside `mcm.py`):
+Follow the first-time setup prompt (unless pre-configured inside `mcm_core/config.py`):
    - Enter your target Minecraft version (e.g., `1.21.4`, `1.20.1`).
    - Select your mod loader (`Fabric`, `NeoForge`, `Forge`, or `Quilt`).
    - If your `.minecraft` folder isn't found in a standard location, paste its path when prompted.
@@ -123,7 +126,7 @@ Modrinth works automatically with no setup. To also check, search, and download 
 
 ## Configuration (Optional)
 
-To skip startup prompts or point MCM at a custom launcher instance / specific world's datapacks folder, edit the `CONFIGURATION` section near the top of [`mcm.py`](mcm.py):
+To skip startup prompts or point MCM at a custom launcher instance / specific world's datapacks folder, edit [`mcm_core/config.py`](mcm_core/config.py):
 
 | Setting | Default | Description |
 | :--- | :--- | :--- |
@@ -159,8 +162,8 @@ To skip startup prompts or point MCM at a custom launcher instance / specific wo
   [3] Data Packs      ( 3 local)  datapacks\
   [4] Shader Packs    ( 5 local)  shaderpacks\
 
-  [b] Backups & Restore   [d] Doctor   [i] Instances   [m] Modpack (.mrpack)
-  [s] Settings   [q] Quit
+  [b] Backups & Restore   [d] Doctor   [l] Logs   [u] Migrate
+  [i] Instances   [m] Modpacks / Lock / Server   [s] Settings   [q] Quit
 ```
 
 ### Category Workspace Menu
@@ -204,11 +207,18 @@ python mcm.py scan --category mods --json
 python mcm.py update --category mods --platform modrinth --dry-run
 python mcm.py update --category mods --platform modrinth --all
 python mcm.py search sodium --category mods
-python mcm.py doctor --json
+python mcm.py doctor --logs --json
+python mcm.py logs --json
+python mcm.py migrate 1.21.8 --json
+python mcm.py diff "Survival 1.21.4" "Testing Copy"
+python mcm.py lock export
+python mcm.py lock check --json
+python mcm.py lock apply --dry-run
 python mcm.py backup list
 python mcm.py backup restore <snapshot_name>
 python mcm.py backup prune --keep 5
 python mcm.py export mypack.mrpack --include-local
+python mcm.py export server-pack.zip --server
 python mcm.py import mypack.mrpack --dry-run
 python mcm.py instances --json
 python mcm.py instances create "Survival 1.21.4" --mc 1.21.4 --loader fabric
@@ -264,7 +274,7 @@ python -m unittest discover -p "test_*.py" -v
 
 Contributions, bug reports, and feature ideas are welcome! Feel free to open an issue or submit a pull request.
 
-When editing `mcm.py`, please try to keep it **zero-dependency** (Python 3.10+ standard library only) so anyone can run it effortlessly without installing packages.
+When editing `mcm.py` or modules inside `mcm_core/`, please keep the project **zero-dependency** (Python 3.10+ standard library only) so anyone can run it effortlessly without installing packages.
 
 ---
 

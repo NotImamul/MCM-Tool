@@ -11,6 +11,7 @@
   },
   "files": [
     "mcm.py",
+    "mcm_core/*.py",
     "bin/mcm.js",
     "README.md",
     "LICENSE"
