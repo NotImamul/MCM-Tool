@@ -199,7 +199,7 @@ def switch_instance_menu(settings: config.AppSettings) -> config.AppSettings | N
                 release_channel=ch,
                 target_dir=Path(raw_dir) if raw_dir else None,
             )
-            print(ui.c(f"  {'✓' if ok else '[!]'} {msg}", config.Color.GREEN if ok else config.Color.RED))
+            print(ui.c(f"  {ui.g('✓', '+') if ok else '[!]'} {msg}", config.Color.GREEN if ok else config.Color.RED))
             if ok and entry:
                 try:
                     go = input(ui.c("  Switch to this new instance now? (y/n): ", config.Color.BOLD)).strip().lower()
@@ -239,7 +239,7 @@ def switch_instance_menu(settings: config.AppSettings) -> config.AppSettings | N
                 new_name,
                 include_saves=inc_saves,
             )
-            print(ui.c(f"  {'✓' if ok else '[!]'} {msg}", config.Color.GREEN if ok else config.Color.RED))
+            print(ui.c(f"  {ui.g('✓', '+') if ok else '[!]'} {msg}", config.Color.GREEN if ok else config.Color.RED))
             if ok and entry:
                 try:
                     go = input(ui.c("  Switch to the cloned instance now? (y/n): ", config.Color.BOLD)).strip().lower()
@@ -283,7 +283,7 @@ def switch_instance_menu(settings: config.AppSettings) -> config.AppSettings | N
             old_path = Path(target_inst["path"])
             was_current = ui.same_path(old_path, current.minecraft_dir)
             ok, msg, entry = instances.rename_instance(old_path, new_name, rename_folder=ren_folder)
-            print(ui.c(f"  {'✓' if ok else '[!]'} {msg}", config.Color.GREEN if ok else config.Color.RED))
+            print(ui.c(f"  {ui.g('✓', '+') if ok else '[!]'} {msg}", config.Color.GREEN if ok else config.Color.RED))
             if ok and entry and was_current:
                 new_path = Path(entry["path"])
                 if not ui.same_path(new_path, current.minecraft_dir):
@@ -349,7 +349,7 @@ def switch_instance_menu(settings: config.AppSettings) -> config.AppSettings | N
 
             was_current = ui.same_path(t_path, current.minecraft_dir)
             ok, msg = instances.delete_instance(t_path, delete_files=delete_files)
-            print(ui.c(f"  {'✓' if ok else '[!]'} {msg}", config.Color.GREEN if ok else config.Color.RED))
+            print(ui.c(f"  {ui.g('✓', '+') if ok else '[!]'} {msg}", config.Color.GREEN if ok else config.Color.RED))
             if ok and delete_files and was_current:
                 remaining = instances.discover_minecraft_instances()
                 fallback = Path(remaining[0]["path"]) if remaining else instances.detect_minecraft_dir()
@@ -373,7 +373,7 @@ def switch_instance_menu(settings: config.AppSettings) -> config.AppSettings | N
                 print()
                 continue
             ok, msg, entry = instances.add_saved_instance(raw_name or target.name, target, source="Saved")
-            print(ui.c(f"  {'✓' if ok else '[!]'} {msg}", config.Color.GREEN if ok else config.Color.RED))
+            print(ui.c(f"  {ui.g('✓', '+') if ok else '[!]'} {msg}", config.Color.GREEN if ok else config.Color.RED))
             if ok and entry:
                 current = instances.resolve_startup_settings(minecraft_dir_override=Path(entry["path"]))
                 current.instance_name = entry["name"]

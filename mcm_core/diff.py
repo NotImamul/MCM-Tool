@@ -152,7 +152,7 @@ def print_instance_diff(result: dict[str, Any]) -> None:
         + "   "
         + ui.c(f"~ Version Diff: {t['version_diff']}", config.Color.YELLOW if t["version_diff"] else config.Color.GRAY)
         + "   "
-        + ui.c(f"⇄ Toggle Diff: {t['disabled_diff']}", config.Color.MAGENTA if t["disabled_diff"] else config.Color.GRAY)
+        + ui.c(f"{ui.g('⇄', '<>')} Toggle Diff: {t['disabled_diff']}", config.Color.MAGENTA if t["disabled_diff"] else config.Color.GRAY)
         + "   "
         + ui.c(f"= Identical: {t['same']}", config.Color.CYAN)
     )
@@ -161,7 +161,7 @@ def print_instance_diff(result: dict[str, Any]) -> None:
     for cat, diff in result["categories"].items():
         if not any(diff[k] for k in ("only_a", "only_b", "version_diff", "disabled_diff")):
             continue
-        print(ui.c(f"  ── {cat.upper()}", config.Color.BOLD))
+        print(ui.c(f"  {ui.g('──', '--')} {cat.upper()}", config.Color.BOLD))
         for x in diff["only_a"]:
             print(ui.c(f"    - [A only] {x['name']} ({x['version']})", config.Color.RED))
         for x in diff["only_b"]:
@@ -171,7 +171,7 @@ def print_instance_diff(result: dict[str, Any]) -> None:
         for x in diff["disabled_diff"]:
             sa = "disabled" if x["disabled_a"] else "enabled"
             sb = "disabled" if x["disabled_b"] else "enabled"
-            print(ui.c(f"    ⇄ [State ] {x['name']}: A={sa}, B={sb}", config.Color.MAGENTA))
+            print(ui.c(f"    {ui.g('⇄', '<>')} [State ] {x['name']}: A={sa}, B={sb}", config.Color.MAGENTA))
         print()
 
 

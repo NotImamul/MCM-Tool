@@ -365,7 +365,7 @@ def print_migration_report(report: dict[str, Any]) -> None:
         bucket = [e for e in items if e["status"] == key]
         if not bucket:
             continue
-        print(ui.c(f"  ── {title} ({len(bucket)})", color, config.Color.BOLD))
+        print(ui.c(f"  {ui.g('──', '--')} {title} ({len(bucket)})", color, config.Color.BOLD))
         for e in bucket:
             ver_info = f" -> {e['target_version']} [{(e.get('release_type') or 'release').upper()}]" if e.get("target_version") else ""
             plat_tag = f" [{ 'MR' if e.get('platform') == 'modrinth' else 'CF' }]" if e.get("platform") else ""

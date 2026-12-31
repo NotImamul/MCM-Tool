@@ -260,11 +260,11 @@ def print_server_export_report(classification: dict[str, Any]) -> None:
         + ui.c(f"? Review: {len(classification['review'])}", config.Color.YELLOW, config.Color.BOLD)
     )
     if classification["client_only"]:
-        print(ui.c("\n  ── Client-Only (excluded)", config.Color.RED, config.Color.BOLD))
+        print(ui.c(f"\n  {ui.g('──', '--')} Client-Only (excluded)", config.Color.RED, config.Color.BOLD))
         for r in classification["client_only"]:
             print(f"    - {r['filename']}  {ui.c('[' + r['source'] + ']', config.Color.GRAY)}")
     if classification["review"]:
-        print(ui.c("\n  ── Needs Manual Review", config.Color.YELLOW, config.Color.BOLD))
+        print(ui.c(f"\n  {ui.g('──', '--')} Needs Manual Review", config.Color.YELLOW, config.Color.BOLD))
         for r in classification["review"]:
             print(f"    ? {r['filename']}  {ui.c(r['reason'], config.Color.GRAY)}")
 

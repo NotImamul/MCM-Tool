@@ -45,7 +45,7 @@ def init_terminal() -> None:
 
     enc = getattr(sys.stdout, "encoding", None) or "utf-8"
     try:
-        "═─●✓✗█░•→".encode(enc)
+        "═─┌┐└┘├┤┬┴┼│●✓✗✖▲◆⊘█░•→↔⇄".encode(enc)
         config._USE_UNICODE = True
     except (LookupError, UnicodeEncodeError):
         config._USE_UNICODE = False
@@ -53,7 +53,14 @@ def init_terminal() -> None:
 
 def g(unicode_text: str, ascii_fallback: str) -> str:
     """Return Unicode glyph when stdout encoding supports it, else ASCII fallback."""
-    return unicode_text if config._USE_UNICODE else ascii_fallback
+    if not config._USE_UNICODE:
+        return ascii_fallback
+    enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+    try:
+        unicode_text.encode(enc)
+        return unicode_text
+    except (LookupError, UnicodeEncodeError):
+        return ascii_fallback
 
 
 def term_width(default: int = 68) -> int:
