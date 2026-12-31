@@ -7,7 +7,11 @@
 ![npm](https://img.shields.io/npm/v/mc-content-manager?color=CB3837&logo=npm&logoColor=white)
 ![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
 
-> **Note:** Let me clear it up, This tool is made with the help of AI. Specifically Gemini 4 Neon xhigh. 
+> **AI Disclosure:** Developed with the assistance of Gemini 4 Neon (XHigh).
+>
+> **Developer's Note:** MCM aims to be fully standalone, distributed as a single executable (`.exe`, `.deb`, etc.), with no separate Python or Node.js installation required.
+>
+> **Warning:** MCM is still under active development. Recommended only for users familiar with software and troubleshooting.
 
 A **zero-dependency Python 3.10+ command-line manager** for updating, searching, installing, and safely deleting your Minecraft content directly from **Modrinth** and **CurseForge**:
 
