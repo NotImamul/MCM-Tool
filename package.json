@@ -1,6 +1,6 @@
 {
   "name": "mc-content-manager",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Zero-dependency CLI manager for Minecraft mods, resource packs, data packs, and shaders from Modrinth & CurseForge.",
   "license": "MIT",
   "author": "NotImamul",
